@@ -1,0 +1,33 @@
+# Compiled CMake/Ninja build artifacts & native shared libraries
+build/
+dist/
+*.so
+*.dylib
+*.dll
+*.o
+*.obj
+*.a
+*.cubin
+*.fatbin
+*.ptx
+compile_commands.json
+
+# Python caches & packaging artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local logs, temp dumps, IDE & OS files
+*.log
+*.tmp
+tmp/
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

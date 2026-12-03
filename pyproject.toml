@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "laypipe"
+version = "0.1.0"
+description = "Symmetric Layout x Pipeline Joint Compiler and Tuner for NVIDIA GPUs (Hopper / Ampere)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["laypipe*"]
