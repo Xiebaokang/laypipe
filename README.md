@@ -108,24 +108,69 @@
 
 ---
 
-## 五、快速编译、运行与复现
+## 五、环境依赖、TileLang 安装与快速复现
 
-### 5.1 从零构建 C++ 核心库与零侵入 TileLang 插件
+### 5.1 已验证环境与版本矩阵
+
+> **重要提示**：LayPipe 的零侵入 C++ 插件 `liblaypipe_tilelang.so` 需要直接包含 TileLang / TVM 的 C++ 头文件（`src/`、`3rdparty/tvm/include`、`3rdparty/tvm/src`）并链接 `build/lib/{libtilelang.so, libtvm_compiler.so, libtvm_runtime.so}`。**请务必从源码编译安装 TileLang，不要仅用 `pip install tilelang` 预编译 wheel**（wheel 不含 C++ 源码头文件，且可能存在 `libstdc++` ABI 不匹配）。
+
+| 组件 | 要求 | 本项目 H100 实测验证版本 |
+|---|---|---|
+| **TileLang（上游原版，零修改）** | `v0.1.16`（需 `--recursive` 含 `3rdparty/tvm`） | **`0.1.16+gitb1950fcb`**（commit `b1950fcb081f1b07df68791ababad35f9bdb5962`，`TILELANG_DIRTY=0`） |
+| **Python** | `>= 3.10` | `3.10.20` |
+| **PyTorch** | `>= 2.4`（匹配本机 CUDA） | `2.13.0+cu126` |
+| **CUDA Toolkit (`nvcc`)** | A100 (`sm_80`) `>= 12.1`；H100 (`sm_90a`) `>= 12.4` | `12.8` (`V12.8.61`) |
+| **C++ 工具链** | `g++ >= 11` (C++17), `CMake >= 3.26`, `Ninja` | `g++ 11.4.0`, `CMake 4.3.4`, `Ninja` |
+| **FFI / 对比基线（可选）** | `apache-tvm-ffi`（随 TileLang 安装）；`triton`（仅横向对比需要） | `tvm_ffi 0.1.11`, `triton 3.7.1` |
+
+### 5.2 第一步：从源码安装上游 TileLang（锁定兼容版本）
 
 ```bash
+# 0. 建议新建独立 conda 环境并先安装匹配本机 CUDA 的 PyTorch 与构建工具
+conda create -n laypipe python=3.10 -y
+conda activate laypipe
+pip install torch cmake ninja numpy
+
+# 1. 克隆上游 TileLang（必须带 --recursive 拉取 3rdparty/tvm 与 tvm-ffi 子模块）
+git clone --recursive https://github.com/tile-ai/tilelang.git
+cd tilelang
+
+# 2. 切换到 LayPipe 已完整验证的精确提交（v0.1.16 系列；也可用 git checkout v0.1.16）
+git checkout b1950fcb081f1b07df68791ababad35f9bdb5962
+git submodule update --init --recursive
+
+# 3. 从源码编译并可编辑安装（会生成 build/lib/libtilelang.so 及 libtvm_*.so）
+pip install -e . -v
+
+# （备选：若偏好手动 CMake + Ninja 构建，也可使用如下命令后配合 PYTHONPATH）
+# cmake -B build -G Ninja -DUSE_CUDA=ON
+# cmake --build build -j"$(nproc)"
+# pip install "apache-tvm-ffi>=0.1.11,<0.1.13"
+
+# 4. 确认 C++ 动态库产物就位
+ls -lh build/lib/libtilelang.so build/lib/libtvm_compiler.so build/lib/libtvm_runtime.so
+export TILELANG_ROOT=$PWD
+```
+
+### 5.3 第二步：从零构建 LayPipe C++ 核心库与零侵入插件
+
+> **ABI 一致性提示**：请确保在**同一个 conda 环境**下、使用**同一版本的 `g++`** 编译 TileLang 与 LayPipe。
+
+```bash
+cd ..
 git clone https://github.com/Xiebaokang/laypipe.git
 cd laypipe
 
 # 1. 构建纯 C++17 核心 (liblaypipe_core.so) 与 TileLang 插件 (liblaypipe_tilelang.so)
-#    CMake 会优先读取 -DTILELANG_ROOT / $TILELANG_ROOT / 当前 Python 环境中的 tilelang
-cmake -B build -G Ninja -DTILELANG_ROOT=/path/to/tilelang
-cmake --build build -j
+#    CMake 会按 -DTILELANG_ROOT -> $TILELANG_ROOT -> 当前 Python 环境 tilelang -> ../tilelang 依次自动探测
+cmake -B build -G Ninja -DTILELANG_ROOT=$TILELANG_ROOT
+cmake --build build -j"$(nproc)"
 
-# 2. 以可编辑模式安装（或直接 export PYTHONPATH=$PWD:/path/to/tilelang）
+# 2. 以可编辑模式安装（或直接 export PYTHONPATH=$PWD:$TILELANG_ROOT）
 pip install -e . --no-build-isolation
 ```
 
-### 5.2 运行测试与评测套件
+### 5.4 第三步：运行测试与评测套件
 
 ```bash
 export PYTHONPATH=$PWD:/path/to/tilelang
