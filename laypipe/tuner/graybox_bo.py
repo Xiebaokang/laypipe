@@ -611,7 +611,9 @@ class GrayBoxJointTuner:
                         pfp = vp.plan.fingerprint()
                         if pfp in pool_by_fp:
                             continue
-                        feat_new = extract_joint_features(fg, vp.plan, vp.report)
+                        feat_new = extract_joint_features(
+                            fg, vp.plan, vp.report, regimes=self.pruner.regimes
+                        )
                         pool_by_fp[pfp] = (vp.plan, vp.report, feat_new)
 
             unmeasured = [
@@ -733,6 +735,7 @@ class GrayBoxJointTuner:
         init_per_shape: int = 1,
         convergence_patience: int | None = None,
         min_rel_gain: float = 0.005,
+        hw: object | None = None,
     ) -> TileShapeTuningResult:
         """Jointly co-search (BM, BN) Tile-Shape x Layout x Pipeline x Post-WS Schedule.
 
@@ -744,10 +747,11 @@ class GrayBoxJointTuner:
         from dataclasses import replace
 
         from laypipe.ir import extract_tile_flow_from_prim_func
-        from laypipe.schedule import SymmetricScheduleConstructor
+        from laypipe.schedule import SymmetricScheduleConstructor, get_hardware_spec
 
-        constructor = SymmetricScheduleConstructor()
-        pruner = IntervalMaxPlusPruner()
+        resolved_hw = hw if hw is not None else get_hardware_spec("auto")
+        constructor = SymmetricScheduleConstructor(hw=resolved_hw)
+        pruner = IntervalMaxPlusPruner(arch=resolved_hw.arch)
 
         # Per-shape lifted artifacts + merged candidate pool keyed by plan fingerprint
         shape_artifacts: dict[tuple[int, ...], tuple[object, object]] = {}
@@ -783,7 +787,11 @@ class GrayBoxJointTuner:
                 if fp in pool_by_fp:
                     continue
                 feat = extract_joint_features(
-                    fg, sc.plan, sc.report, regime_cycles=sc.regime_cycles
+                    fg,
+                    sc.plan,
+                    sc.report,
+                    regime_cycles=sc.regime_cycles,
+                    regimes=pruner.regimes,
                 )
                 pool_by_fp[fp] = (ts_tuple, fg, sc.plan, sc.report, feat)
                 if s_idx in seed_idxs:

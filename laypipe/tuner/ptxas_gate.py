@@ -1,6 +1,6 @@
 """Stage 2: ptxas-First multi-fidelity parallel compilation resource gate.
 
-Compiles candidate CUDA sources to CUBIN via `nvcc -cubin -arch=sm_90a --ptxas-options=-v`
+Compiles candidate CUDA sources to CUBIN via `nvcc -cubin -arch=<arch> --ptxas-options=-v`
 and verifies with `cuobjdump --dump-resource-usage` using zero GPU execution time,
 extracting exact (REG, STACK, SPILL, SMEM, ActualCTA/SM) ledgers before benchmarking.
 """
@@ -8,6 +8,7 @@ extracting exact (REG, STACK, SPILL, SMEM, ActualCTA/SM) ledgers before benchmar
 from __future__ import annotations
 
 import concurrent.futures
+import dataclasses
 import hashlib
 import os
 import re
@@ -18,7 +19,12 @@ import time
 from dataclasses import dataclass
 from typing import Sequence
 
-from laypipe.schedule.verifier import DEFAULT_HOPPER_SPEC, HopperHardwareSpec
+from laypipe.schedule.verifier import (
+    DEFAULT_HOPPER_SPEC,
+    HopperHardwareSpec,
+    detect_gpu_arch,
+    get_hardware_spec,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +44,7 @@ class PtxasCompileItem:
 class PtxasGatePolicy:
     """Hard resource thresholds enforced by the ptxas-First gate."""
 
-    arch: str = "sm_90a"
+    arch: str = "auto"
     max_stack_bytes: int = 256
     max_spill_bytes: int = 0
     min_cta_per_sm: int = 1
@@ -208,10 +214,21 @@ class PtxasFirstGate:
     def __init__(
         self,
         policy: PtxasGatePolicy | None = None,
-        hw: HopperHardwareSpec = DEFAULT_HOPPER_SPEC,
+        hw: HopperHardwareSpec | None = None,
     ) -> None:
-        self.policy = policy or PtxasGatePolicy()
-        self.hw = hw
+        raw_policy = policy or PtxasGatePolicy()
+        raw_arch = raw_policy.arch.strip()
+        resolved_arch = (
+            detect_gpu_arch()
+            if raw_arch.lower() in ("", "auto", "cuda")
+            else raw_arch
+        )
+        self.policy = (
+            dataclasses.replace(raw_policy, arch=resolved_arch)
+            if resolved_arch != raw_policy.arch
+            else raw_policy
+        )
+        self.hw = hw if hw is not None else get_hardware_spec(resolved_arch)
         self._nvcc_bin = _find_cuda_tool("nvcc")
         self._cuobjdump_bin = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
         self._tl_flags = _resolve_tilelang_include_flags()

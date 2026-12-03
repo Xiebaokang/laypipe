@@ -175,14 +175,15 @@ pip install -e . --no-build-isolation
 ```bash
 export PYTHONPATH=$PWD:/path/to/tilelang
 
-# 1. 全量 M0–M11 回归测试（56 项，覆盖代数/BPP/校验/剪枝/灰盒BO/C++ Pass/端到端）
+# 1. 全量 M0–M12 回归测试（含 A100 sm_80 专项测试 test_m12_ampere_a100_support.py）
+python -m pytest tests/test_m12_ampere_a100_support.py -v
 python -m unittest discover -s tests -p "test_m*.py" -v
 
 # 2. 18 个 GPU Kernel 家族 compute-sanitizer --tool memcheck 零错审计
 compute-sanitizer --tool memcheck python -m laypipe.bench.audit_worker
 
-# 3. 零偏置「最强 vs 最强」12 算子评测 & Hopper TMA+WS Triton 对齐脚本
-python laypipe/bench/strongest_vs_strongest_bench.py
+# 3. 零偏置「最强 vs 最强」架构自适应评测（H100 跑全部 12 算子，A100 自动跳过 FP8 并切非 WS 搜索空间）
+python laypipe/bench/strongest_vs_strongest_bench.py --out results.json
 python laypipe/bench/fill_triton_baselines.py
 
 # 4. 重新生成全部 5 张 300-DPI 论文级图表 & 12 页 PPTX 汇报文稿
@@ -192,13 +193,33 @@ python docs/generate_ppt.py
 
 ---
 
-## 六、在 A100 (`sm_80`) 平台上的拓展与测试指南
+## 六、NVIDIA A100 (`sm_80`) 架构原生支持与验证指南
 
-LayPipe 的核心抽象（扩展 $\mathbb{F}_2$ 代数、BPP 置换传播、拷贝吸收探测器、`JointPlan`、6 工况区间 Max-Plus 剪枝、灰盒 BO、对称 `RS↔SS` / 代数对偶 / `half2` SIMD / `if-else` 分支 SMEM 克隆 Pass）均独立于 Hopper 硬件，迁移到 **NVIDIA A100 (`sm_80`)** 主要只需适配以下 4 个明确扩展点：
+LayPipe 已实现基于硬件能力标志位（`supports_tma`, `supports_wgmma`, `supports_warp_specialization`, `supports_setmaxnreg`, `supports_fp8_tensorcore`）的**架构感知自适应**，无需任何算子特化补丁即可在 **NVIDIA A100 (`sm_80`)** 上直接运行（自动屏蔽 Hopper 独占的 Warp Specialization / `setmaxnreg` / `TMA` / `WGMMA` / Post-WS 异步调度，转向 `cp.async` + `ldmatrix` + `mma.sync` 多级流水与代数布局优化）：
 
-| 模块 | A100 (`sm_80`) 适配要点 | 代码位置 |
+| 模块 | 已实现的 A100 (`sm_80`) 架构感知机制 | 代码位置 |
 |---|---|---|
-| **1. 物理资源上限** | 已内置 `DEFAULT_AMPERE_SPEC`（`163 KiB` 动态 SMEM 上限、`81.5 KiB` 2-CTA 悬崖、`64K` 寄存器文件），通过 `get_hardware_spec("sm_80")` 即可传入 `UnifiedVerifier` 与 `PtxasFirstGate` | [laypipe/schedule/verifier.py](laypipe/schedule/verifier.py)<br>[laypipe/tuner/ptxas_gate.py](laypipe/tuner/ptxas_gate.py) |
-| **2. 拷贝与矩阵指令契约** | A100 无 `TMA` 与 `WGMMA`，改用 `cp.async.cg.16B` + `ldmatrix` + `mma.sync.m16n8k16`（`sm_80` 依然原生支持 `LDSM.T`、`16B cp.async`、XOR Swizzle 与 Marlin 4-bit `LOP3` 推导！） | [laypipe/algebra/copy_analyzer.py](laypipe/algebra/copy_analyzer.py)<br>[csrc/algebra/copy_analyzer.cc](csrc/algebra/copy_analyzer.cc) |
-| **3. 流水拓扑约束** | A100 无 Hopper Warp Specialization（`setmaxnreg`），在 `ScheduleSpaceConfig` 中将拓扑限定为 `single_wg` + 多级 `cp.async` RingSMEM（$d \in \{1..5\}$），跳过 `ApplyPostWSAsyncWgmmaSchedulePass` | [laypipe/schedule/ws_constructor.py](laypipe/schedule/ws_constructor.py)<br>[laypipe/backends/backend_tilelang.py](laypipe/backends/backend_tilelang.py) |
-| **4. PTX / nvcc 架构参数** | 将 `PtxasGatePolicy(arch="sm_80")` 与 `PTXDirectBackend(arch="sm_80")` 指向 `sm_80`；其中核心 `test_m0`, `test_m1`, `test_m3`, `test_m4` 以及 `W4A16` / `GatedGEMM` / `Mamba-2` / `DualGEMM` 可直接作为 A100 首批验证基线 | [laypipe/tuner/ptxas_gate.py](laypipe/tuner/ptxas_gate.py)<br>[laypipe/backends/backend_ptx.py](laypipe/backends/backend_ptx.py) |
+| **1. 硬件能力建模与物理校验** | `DEFAULT_AMPERE_SPEC`（`163 KiB` SMEM 上限、`81.5 KiB` 2-CTA 悬崖、全套能力标志位）+ `detect_gpu_arch()` 自动检测 + `UnifiedVerifier` 硬拦截 `ws_*`、`post_ws_schedule != "none"` 与 `tma_mbarrier` | [laypipe/schedule/verifier.py](laypipe/schedule/verifier.py) |
+| **2. 拷贝探测与 BPP 传播** | `HierarchicalCopyAnalyzer.analyze_g2s(..., supports_tma=False)` 自动将 `TMA` 降级为 `cp.async.16B`/`4B`；`BoundedPermPropagator(supports_tma=False)` 生成 `cp_async_ring` 载体 | [laypipe/algebra/copy_analyzer.py](laypipe/algebra/copy_analyzer.py)<br>[laypipe/bpp/propagator.py](laypipe/bpp/propagator.py) |
+| **3. 无 WS 调度构造器** | `ScheduleSpaceConfig.for_arch("sm_80")` 自动将拓扑收敛为 `("single_wg", "overlap")`、清空 `ws_reg_profiles`、使用 `cp_async_minus_one` 槽位核算；`SymmetricScheduleConstructor` 自动过滤 `ws_*` 与 `post_ws_schedules` | [laypipe/schedule/ws_constructor.py](laypipe/schedule/ws_constructor.py) |
+| **4. 变异、剪枝、特征与灰盒 BO** | `SymmetricMutationEngine` 剔除 `ws_*` 并让 `coupled_storage_reg` 在 `single_wg`/`overlap` 上执行 `RS↔SS` 鞍点跳变；新增 `AMPERE_SIX_HARDWARE_REGIMES`；`features.py` 动态按 `report` SMEM 上限归一化（不再硬编码 227 KiB）；`co_search_tile_shapes` 透传 `hw` | [laypipe/tuner/mutations.py](laypipe/tuner/mutations.py)<br>[laypipe/tuner/interval_mcm.py](laypipe/tuner/interval_mcm.py)<br>[laypipe/tuner/features.py](laypipe/tuner/features.py)<br>[laypipe/tuner/graybox_bo.py](laypipe/tuner/graybox_bo.py) |
+| **5. 双后端与 ptxas 门控** | `TileLangBackendA` 从 `target` 自动解析 `arch`/`hw`，在 `sm_80` 上强制 `ws_producer_reg=0, ws_consumer_reg=0`、跳过 `apply_post_ws_schedule` 并锁定 `tl.disable_warp_specialized=True`；`PtxasFirstGate` 与 `PtxDirectBackendB` 默认 `arch="auto"`（A100 自动输出 `.version 8.0 / .target sm_80` 并以 `nvcc/ptxas -arch=sm_80` 编译） | [laypipe/backends/backend_tilelang.py](laypipe/backends/backend_tilelang.py)<br>[laypipe/backends/backend_ptx.py](laypipe/backends/backend_ptx.py)<br>[laypipe/tuner/ptxas_gate.py](laypipe/tuner/ptxas_gate.py) |
+| **6. 评测套件与专项回归测试** | `strongest_vs_strongest_bench.py` 在 A100 上自动跳过 FP8 算子并运行 9 个 FP16/BF16/W4A16 算子的非 WS 搜索；`tests/test_m12_ampere_a100_support.py` 全链路实测 17 算子图校验 + 5 组真实 `sm_80` TileLang/nvcc/ptxas CUBIN 编译 | [laypipe/bench/strongest_vs_strongest_bench.py](laypipe/bench/strongest_vs_strongest_bench.py)<br>[tests/test_m12_ampere_a100_support.py](tests/test_m12_ampere_a100_support.py) |
+
+### 在 A100 机器上拉取与快速验证
+
+```bash
+git clone https://github.com/Xiebaokang/laypipe.git && cd laypipe
+cmake -B build -G Ninja -DTILELANG_ROOT=$TILELANG_ROOT
+cmake --build build -j"$(nproc)"
+export PYTHONPATH=$PWD:$TILELANG_ROOT
+
+# 1. 运行 A100 专项端到端测试（校验 / 无 WS 调度 / 变异剪枝 BO / 真实 sm_80 CUBIN 编译）
+python -m pytest tests/test_m12_ampere_a100_support.py -v
+
+# 2. 在 A100 上运行架构无关核心测试（代数 / BPP / 灰盒 BO）
+python -m pytest tests/test_m0_algebra.py tests/test_m1_bpp_and_repack.py -v
+
+# 3. 在 A100 上实测 9 个 FP16/BF16/W4A16 算子的「最强 vs 最强」对比（自动跳过 FP8 与 WS）
+python laypipe/bench/strongest_vs_strongest_bench.py --out a100_strongest.json
+```

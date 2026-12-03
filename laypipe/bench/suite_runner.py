@@ -89,7 +89,7 @@ def run_gated_gemm_h100_suite(
     backend = TileLangBackendA(target="cuda")
     gate = PtxasFirstGate(
         policy=PtxasGatePolicy(
-            arch="sm_90a", max_stack_bytes=512, max_spill_bytes=512, min_cta_per_sm=1, max_workers=4
+            arch="auto", max_stack_bytes=512, max_spill_bytes=512, min_cta_per_sm=1, max_workers=4
         )
     )
 
@@ -201,7 +201,7 @@ def run_dual_gemm_rs_ss_h100_suite(
     backend = TileLangBackendA(target="cuda")
     gate = PtxasFirstGate(
         policy=PtxasGatePolicy(
-            arch="sm_90a", max_stack_bytes=512, max_spill_bytes=512, min_cta_per_sm=1, max_workers=2
+            arch="auto", max_stack_bytes=512, max_spill_bytes=512, min_cta_per_sm=1, max_workers=2
         )
     )
     torch.manual_seed(2026)

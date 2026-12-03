@@ -1,7 +1,8 @@
-"""Unified physical & semantic verifier for LayPipe JointPlans (sm_90a)."""
+"""Unified physical & semantic verifier for LayPipe JointPlans (Hopper sm_90a & Ampere sm_80)."""
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass
 
@@ -10,19 +11,28 @@ from laypipe.ir import CarrierSpec, JointPlan, TileFlowGraph
 
 @dataclass(frozen=True, slots=True)
 class HopperHardwareSpec:
-    """Physical resource ceilings and cliffs for NVIDIA Hopper (sm_90a)."""
+    """Physical SM resource ceilings, cliffs, and ISA capabilities for NVIDIA GPUs."""
 
     arch: str = "sm_90a"
     c_smem_bytes: int = 232_448  # 227 KiB dynamic SMEM ceiling on H100
     smem_2cta_cliff_bytes: int = 116_224  # 113.5 KiB 2-CTA/SM half-capacity cliff
     rf_per_sm: int = 65_536  # 64K 32-bit registers per SM
     max_regs_per_thread: int = 255
-    reg_granularity: int = 8  # Hopper register allocation / setmaxnreg step
+    reg_granularity: int = 8  # Register allocation / setmaxnreg step
     max_warps_per_sm: int = 64
     threads_per_warp: int = 32
     threads_per_wg: int = 128  # 4 warps per Hopper WarpGroup
     smem_align_bytes: int = 128
+    # Architectural ISA capabilities (Hopper sm_90a defaults)
+    supports_tma: bool = True
+    supports_wgmma: bool = True
+    supports_warp_specialization: bool = True
+    supports_setmaxnreg: bool = True
+    supports_fp8_tensorcore: bool = True
+    default_ring_slot_policy: str = "full_stages"
 
+
+GpuHardwareSpec = HopperHardwareSpec
 
 DEFAULT_HOPPER_SPEC = HopperHardwareSpec()
 DEFAULT_AMPERE_SPEC = HopperHardwareSpec(
@@ -36,14 +46,54 @@ DEFAULT_AMPERE_SPEC = HopperHardwareSpec(
     threads_per_warp=32,
     threads_per_wg=128,
     smem_align_bytes=128,
+    supports_tma=False,
+    supports_wgmma=False,
+    supports_warp_specialization=False,
+    supports_setmaxnreg=False,
+    supports_fp8_tensorcore=False,
+    default_ring_slot_policy="cp_async_minus_one",
 )
 
 
-def get_hardware_spec(arch: str = "sm_90a") -> HopperHardwareSpec:
-    """Return physical SM resource spec for Hopper (`sm_90a`) or Ampere (`sm_80`)."""
+def detect_gpu_arch(default: str = "sm_90a") -> str:
+    """Auto-detect the active CUDA device SM architecture (e.g. 'sm_90a' on H100, 'sm_80' on A100)."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            if major == 9 and minor == 0:
+                return "sm_90a"
+            if major >= 9:
+                return f"sm_{major}{minor}a"
+            return f"sm_{major}{minor}"
+    except Exception:
+        pass
+    return default
+
+
+def get_hardware_spec(arch: str = "auto") -> HopperHardwareSpec:
+    """Return physical SM resource & ISA capability spec for Hopper (`sm_90a`), Ampere (`sm_80`/`sm_86`), or Ada (`sm_89`)."""
     a = arch.lower().strip()
-    if a.startswith("sm_80") or a.startswith("sm_86") or "a100" in a or "ampere" in a:
+    if a in ("", "auto", "cuda"):
+        a = detect_gpu_arch()
+    if a.startswith("sm_80") or "a100" in a or a == "ampere":
         return DEFAULT_AMPERE_SPEC
+    if a.startswith("sm_86"):
+        return dataclasses.replace(
+            DEFAULT_AMPERE_SPEC,
+            arch="sm_86",
+            c_smem_bytes=101_376,          # 99 KiB dynamic SMEM ceiling on sm_86
+            smem_2cta_cliff_bytes=50_688,  # 49.5 KiB 2-CTA cliff
+        )
+    if a.startswith("sm_89") or "ada" in a or "l40" in a:
+        return dataclasses.replace(
+            DEFAULT_AMPERE_SPEC,
+            arch="sm_89",
+            c_smem_bytes=101_376,          # 99 KiB dynamic SMEM ceiling on sm_89
+            smem_2cta_cliff_bytes=50_688,
+            supports_fp8_tensorcore=True,
+        )
     return DEFAULT_HOPPER_SPEC
 
 
@@ -156,7 +206,20 @@ class UnifiedVerifier:
 
         # Identify distinct WarpGroups and consumer threads
         wg_ids = sorted({ns.warpgroup_id for ns in plan.node_states.values()}) or [0]
-        is_ws = plan.topology.startswith("ws_") and len(wg_ids) >= 2
+        if plan.topology.startswith("ws_") and not hw.supports_warp_specialization:
+            violations.append(
+                f"Topology '{plan.topology}' requires Warp Specialization, unsupported on {hw.arch}"
+            )
+        if plan.post_ws_schedule != "none" and not hw.supports_warp_specialization:
+            violations.append(
+                f"post_ws_schedule '{plan.post_ws_schedule}' requires Hopper Warp Specialization / "
+                f"async WGMMA, unsupported on {hw.arch}"
+            )
+        is_ws = (
+            plan.topology.startswith("ws_")
+            and len(wg_ids) >= 2
+            and hw.supports_warp_specialization
+        )
         if is_ws:
             # Producer WG = 1 WG (4 warps); remaining warps are consumer WGs
             consumer_warps = max(4, num_warps - 4)
@@ -271,6 +334,11 @@ class UnifiedVerifier:
         async_contract_ok = True
         async_protocols = {"merged_ring_mbarrier", "tma_mbarrier", "cp_async_ring"}
         for eid, cs in plan.carriers.items():
+            if cs.sync_protocol == "tma_mbarrier" and not hw.supports_tma:
+                async_contract_ok = False
+                violations.append(
+                    f"Edge {eid}: sync_protocol 'tma_mbarrier' requires TMA, unsupported on {hw.arch}"
+                )
             if cs.sync_protocol in async_protocols and cs.version_count >= 2:
                 if cs.storage_scope != "shared.dyn":
                     async_contract_ok = False
@@ -278,10 +346,13 @@ class UnifiedVerifier:
                         f"Edge {eid}: async ring protocol {cs.sync_protocol} requires shared.dyn scope"
                     )
                 if cs.absorption is not None and cs.absorption.path_kind in ("G2S", "G2R"):
-                    if not (cs.absorption.can_cp_async or cs.absorption.can_tma):
+                    can_async_hw = cs.absorption.can_cp_async or (
+                        hw.supports_tma and cs.absorption.can_tma
+                    )
+                    if not can_async_hw:
                         async_contract_ok = False
                         violations.append(
-                            f"Edge {eid}: async G2S ring illegal ({cs.absorption.selected_inst}, "
+                            f"Edge {eid}: async G2S ring illegal on {hw.arch} ({cs.absorption.selected_inst}, "
                             f"vec={cs.absorption.max_vec_bytes}B < 4B)"
                         )
             if cs.sync_protocol == "early_rs_release" and cs.storage_scope != "local.fragment":

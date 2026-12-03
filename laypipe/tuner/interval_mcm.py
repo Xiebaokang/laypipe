@@ -11,7 +11,7 @@ import tvm_ffi
 
 from laypipe._ffi import load_core
 from laypipe.ir import CarrierSpec, FlowNode, JointPlan, TileFlowGraph
-from laypipe.schedule import VerificationReport, VerifiedPlan
+from laypipe.schedule import VerificationReport, VerifiedPlan, get_hardware_spec
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +85,72 @@ SIX_HARDWARE_REGIMES: tuple[HardwareRegime, ...] = (
         alu_cyc=14.0,
     ),
 )
+
+# Ampere A100 (sm_80) 6-Regime Anchor Grid: cp.async + mma.sync + HBM2e (1.94 TB/s, 108 SMs)
+AMPERE_SIX_HARDWARE_REGIMES: tuple[HardwareRegime, ...] = (
+    HardwareRegime(
+        name="l2_hot_tc",
+        tma_base_cyc=220.0,
+        hbm_bytes_per_cyc=192.0,
+        simt_issue_cyc=14.0,
+        wgmma_cyc=260.0,
+        bar_cyc=28.0,
+        alu_cyc=4.5,
+    ),
+    HardwareRegime(
+        name="l2_hot_valu",
+        tma_base_cyc=220.0,
+        hbm_bytes_per_cyc=192.0,
+        simt_issue_cyc=14.0,
+        wgmma_cyc=165.0,
+        bar_cyc=28.0,
+        alu_cyc=15.0,
+    ),
+    HardwareRegime(
+        name="hbm_stream_tc",
+        tma_base_cyc=620.0,
+        hbm_bytes_per_cyc=36.0,
+        simt_issue_cyc=22.0,
+        wgmma_cyc=260.0,
+        bar_cyc=28.0,
+        alu_cyc=4.5,
+    ),
+    HardwareRegime(
+        name="hbm_stream_valu",
+        tma_base_cyc=620.0,
+        hbm_bytes_per_cyc=36.0,
+        simt_issue_cyc=22.0,
+        wgmma_cyc=165.0,
+        bar_cyc=28.0,
+        alu_cyc=15.0,
+    ),
+    HardwareRegime(
+        name="hbm_congested_tc",
+        tma_base_cyc=1300.0,
+        hbm_bytes_per_cyc=18.0,
+        simt_issue_cyc=32.0,
+        wgmma_cyc=260.0,
+        bar_cyc=28.0,
+        alu_cyc=4.5,
+    ),
+    HardwareRegime(
+        name="hbm_congested_valu",
+        tma_base_cyc=1300.0,
+        hbm_bytes_per_cyc=18.0,
+        simt_issue_cyc=32.0,
+        wgmma_cyc=165.0,
+        bar_cyc=28.0,
+        alu_cyc=15.0,
+    ),
+)
+
+
+def get_hardware_regimes(arch: str = "auto") -> tuple[HardwareRegime, ...]:
+    """Return architecture-specific 6-regime Max-Plus latency anchors (Hopper vs Ampere)."""
+    hw = get_hardware_spec(arch)
+    if not hw.supports_wgmma:
+        return AMPERE_SIX_HARDWARE_REGIMES
+    return SIX_HARDWARE_REGIMES
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,10 +495,16 @@ class IntervalMaxPlusPruner:
 
     def __init__(
         self,
-        regimes: Sequence[HardwareRegime] = SIX_HARDWARE_REGIMES,
+        regimes: Sequence[HardwareRegime] | None = None,
         eps: float = 0.08,
+        arch: str | None = None,
     ) -> None:
-        self.regimes = tuple(regimes)
+        if regimes is not None:
+            self.regimes = tuple(regimes)
+        elif arch is not None:
+            self.regimes = get_hardware_regimes(arch)
+        else:
+            self.regimes = SIX_HARDWARE_REGIMES
         self.eps = float(eps)
 
     def prune(

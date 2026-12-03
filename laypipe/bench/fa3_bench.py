@@ -453,7 +453,7 @@ class FA3BenchResult:
 def _make_gate() -> PtxasFirstGate:
     return PtxasFirstGate(
         policy=PtxasGatePolicy(
-            arch="sm_90a", max_stack_bytes=4096, max_spill_bytes=4096, min_cta_per_sm=1, max_workers=2
+            arch="auto", max_stack_bytes=4096, max_spill_bytes=4096, min_cta_per_sm=1, max_workers=2
         )
     )
 

@@ -55,18 +55,36 @@ class HierarchicalCopyAnalyzer:
 
     @staticmethod
     def analyze_g2s(
-        c_mat: F2Matrix, elem_bits: int, max_tma_splits: int = 8
+        c_mat: F2Matrix,
+        elem_bits: int,
+        max_tma_splits: int = 8,
+        supports_tma: bool = True,
     ) -> CopyAbsorptionReport:
         m = _get_fn("laypipe.analyze_g2s")(
             c_mat.num_rows, list(c_mat.cols), int(elem_bits), int(max_tma_splits)
         )
+        selected_inst = str(m["selected_inst"])
+        max_vec_bytes = int(m["max_vec_bytes"])
+        can_cp_async = bool(m["can_cp_async"])
+        can_tma = bool(m["can_tma"])
+        tma_splits = int(m["tma_splits"])
+        if not supports_tma:
+            can_tma = False
+            tma_splits = 0
+            if selected_inst == "TMA":
+                if can_cp_async and max_vec_bytes >= 16:
+                    selected_inst = "cp.async.16B"
+                elif can_cp_async and max_vec_bytes >= 4:
+                    selected_inst = "cp.async.4B"
+                else:
+                    selected_inst = "LDG_Reg_STS"
         return CopyAbsorptionReport(
             path_kind="G2S",
-            selected_inst=str(m["selected_inst"]),
-            max_vec_bytes=int(m["max_vec_bytes"]),
-            can_cp_async=bool(m["can_cp_async"]),
-            can_tma=bool(m["can_tma"]),
-            tma_splits=int(m["tma_splits"]),
+            selected_inst=selected_inst,
+            max_vec_bytes=max_vec_bytes,
+            can_cp_async=can_cp_async,
+            can_tma=can_tma,
+            tma_splits=tma_splits,
             gmem_sectors_32b=1,
             bank_conflict_way=1,
             free_broadcast_dim=0,
@@ -74,7 +92,7 @@ class HierarchicalCopyAnalyzer:
             subbyte_unpack_ops=int(m["subbyte_unpack_ops"]),
             common_swizzle=(int(m["swizzle_b"]), int(m["swizzle_m"]), int(m["swizzle_s"])),
             column_action=(),
-            best_reordered_vec_bytes=int(m["max_vec_bytes"]),
+            best_reordered_vec_bytes=max_vec_bytes,
             downgrade_cost_cyc=float(m["downgrade_cost_cyc"]),
         )
 

@@ -18,6 +18,7 @@ from laypipe.tuner.graybox_bo import (
     select_stratified_coverage_seeds,
 )
 from laypipe.tuner.interval_mcm import (
+    AMPERE_SIX_HARDWARE_REGIMES,
     HardwareRegime,
     IntervalMaxPlusPruner,
     PrunedCandidatePool,
@@ -25,6 +26,7 @@ from laypipe.tuner.interval_mcm import (
     ScoredCandidate,
     compute_max_cycle_ratio_cpp,
     evaluate_plan_regimes,
+    get_hardware_regimes,
 )
 from laypipe.tuner.mutations import (
     ALL_MOVE_NAMES,
@@ -44,6 +46,7 @@ from laypipe.tuner.ptxas_gate import (
 
 __all__ = [
     "ALL_MOVE_NAMES",
+    "AMPERE_SIX_HARDWARE_REGIMES",
     "CalibratedPhysicsPrior",
     "EvalOutcome",
     "FEATURE_NAMES",
@@ -71,6 +74,7 @@ __all__ = [
     "evaluate_plan_regimes",
     "expected_improvement_min",
     "extract_joint_features",
+    "get_hardware_regimes",
     "parse_cuobjdump_resource_usage",
     "parse_ptxas_verbose",
     "select_stratified_coverage_seeds",

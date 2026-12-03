@@ -505,15 +505,33 @@ def run_strongest_vs_strongest_suite(
     graph_iters: int = 3,
     only_ops: Optional[Sequence[str]] = None,
 ) -> List[StrongestRow]:
-    """Run all 12 operators under the strict zero-handicap strongest-vs-strongest protocol."""
+    """Run all architecture-supported operators under the strict zero-handicap strongest-vs-strongest protocol."""
     backend = TileLangBackendA(target="cuda")
+    hw = backend.hw
     gate = _make_gate()
     fast_math = {tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True}
     dummy = {0: NodeState(0, "wgmma", 0, 0)}
     rows: List[StrongestRow] = []
 
+    print(
+        f"[LayPipe Strongest-vs-Strongest] arch={hw.arch} | "
+        f"SMEM_cap={hw.c_smem_bytes}B | WS={hw.supports_warp_specialization} | "
+        f"TMA={hw.supports_tma} | FP8={hw.supports_fp8_tensorcore}",
+        flush=True,
+    )
+
     def _want(key: str) -> bool:
         return only_ops is None or key in only_ops
+
+    def _lp_topos(th: int, *, include_single: bool = True) -> List[Tuple[str, int, Optional[int], Optional[int]]]:
+        if not hw.supports_warp_specialization:
+            return [("single_wg", th // 32, None, None)]
+        ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
+        if include_single:
+            return [("single_wg", th // 32, None, None), (ws_topo, ws_nw, pr, cr)]
+        return [(ws_topo, ws_nw, pr, cr)]
+
+    pws_candidates = ("none", "async_wg") if hw.supports_warp_specialization else ("none",)
 
     def _compile_tl_default(raw_fn, pass_cfgs=None):
         ker = tilelang.compile(raw_fn, out_idx=None, target="cuda", pass_configs=pass_cfgs)
@@ -582,25 +600,26 @@ def run_strongest_vs_strongest_suite(
                     ext_lp = extract_tile_flow_from_prim_func(raw_lp)
                 except Exception:
                     continue
-                ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
-                for d_stg in (2, 3):
-                    for pws in ("none", "async_wg"):
-                        try:
-                            art = backend.lower_from_joint_plan(
-                                raw_lp, ext_lp,
-                                JointPlan(f"lp_fa16_{bm}x{bn}_d{d_stg}_{pws}", dummy, {}, num_warps=ws_nw, topology=ws_topo, pipeline_stages=d_stg, post_ws_schedule=pws),
-                                ws_producer_reg=pr, ws_consumer_reg=cr, extra_pass_configs=fast_math, out_idx=None,
-                            )
-                            O = torch.empty_like(Q)
-                            art.kernel(Q, K, V, O); torch.cuda.synchronize()
-                            err = float((O - ref).abs().max().item())
-                            if err > 0.02:
+                fa_lp_stages = (2, 3) if hw.supports_warp_specialization else (1, 2, 3)
+                for topo, nw, pr, cr in _lp_topos(th, include_single=(not hw.supports_warp_specialization)):
+                    for d_stg in fa_lp_stages:
+                        for pws in pws_candidates:
+                            try:
+                                art = backend.lower_from_joint_plan(
+                                    raw_lp, ext_lp,
+                                    JointPlan(f"lp_fa16_{bm}x{bn}_d{d_stg}_{topo}_{pws}", dummy, {}, num_warps=nw, topology=topo, pipeline_stages=d_stg, post_ws_schedule=pws),
+                                    ws_producer_reg=pr, ws_consumer_reg=cr, extra_pass_configs=fast_math, out_idx=None,
+                                )
+                                O = torch.empty_like(Q)
+                                art.kernel(Q, K, V, O); torch.cuda.synchronize()
+                                err = float((O - ref).abs().max().item())
+                                if err > 0.02:
+                                    continue
+                                ms = _quick_median_ms(lambda k=art.kernel, o=O: k(Q, K, V, o))
+                                if ms < best_lp[0]:
+                                    best_lp = (ms, CandidateWinner(f"LP_{bm}x{bn}", f"{bm}x{bn} T{th} d={d_stg} {topo} {pws}", (lambda k=art.kernel, o=O: k(Q, K, V, o)), art.cuda_source, art.dyn_smem_bytes, nw, err))
+                            except Exception:
                                 continue
-                            ms = _quick_median_ms(lambda k=art.kernel, o=O: k(Q, K, V, o))
-                            if ms < best_lp[0]:
-                                best_lp = (ms, CandidateWinner(f"LP_{bm}x{bn}", f"{bm}x{bn} T{th} d={d_stg} {ws_topo} {pws}", (lambda k=art.kernel, o=O: k(Q, K, V, o)), art.cuda_source, art.dyn_smem_bytes, ws_nw, err))
-                        except Exception:
-                            continue
 
             # Triton sweep
             best_tri: Tuple[float, Optional[CandidateWinner]] = (1e9, None)
@@ -667,25 +686,26 @@ def run_strongest_vs_strongest_suite(
                 ext_lp = extract_tile_flow_from_prim_func(raw_lp)
             except Exception:
                 continue
-            ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
-            for d_stg in (2, 3):
-                for pws in ("none", "async_wg"):
-                    try:
-                        art = backend.lower_from_joint_plan(
-                            raw_lp, ext_lp,
-                            JointPlan(f"lp_gqa_{bm}x{bn}_d{d_stg}_{pws}", dummy, {}, num_warps=ws_nw, topology=ws_topo, pipeline_stages=d_stg, post_ws_schedule=pws),
-                            ws_producer_reg=pr, ws_consumer_reg=cr, extra_pass_configs=fast_math, out_idx=None,
-                        )
-                        O = torch.empty_like(Q)
-                        art.kernel(Q, K, V, O); torch.cuda.synchronize()
-                        err = float((O - ref).abs().max().item())
-                        if err > 0.02:
+            gqa_lp_stages = (2, 3) if hw.supports_warp_specialization else (1, 2, 3)
+            for topo, nw, pr, cr in _lp_topos(th, include_single=(not hw.supports_warp_specialization)):
+                for d_stg in gqa_lp_stages:
+                    for pws in pws_candidates:
+                        try:
+                            art = backend.lower_from_joint_plan(
+                                raw_lp, ext_lp,
+                                JointPlan(f"lp_gqa_{bm}x{bn}_d{d_stg}_{topo}_{pws}", dummy, {}, num_warps=nw, topology=topo, pipeline_stages=d_stg, post_ws_schedule=pws),
+                                ws_producer_reg=pr, ws_consumer_reg=cr, extra_pass_configs=fast_math, out_idx=None,
+                            )
+                            O = torch.empty_like(Q)
+                            art.kernel(Q, K, V, O); torch.cuda.synchronize()
+                            err = float((O - ref).abs().max().item())
+                            if err > 0.02:
+                                continue
+                            ms = _quick_median_ms(lambda k=art.kernel, o=O: k(Q, K, V, o))
+                            if ms < best_lp[0]:
+                                best_lp = (ms, CandidateWinner("LP_GQA", f"{bm}x{bn} T{th} d={d_stg} {topo} {pws}", (lambda k=art.kernel, o=O: k(Q, K, V, o)), art.cuda_source, art.dyn_smem_bytes, nw, err))
+                        except Exception:
                             continue
-                        ms = _quick_median_ms(lambda k=art.kernel, o=O: k(Q, K, V, o))
-                        if ms < best_lp[0]:
-                            best_lp = (ms, CandidateWinner("LP_GQA", f"{bm}x{bn} T{th} d={d_stg} {ws_topo} {pws}", (lambda k=art.kernel, o=O: k(Q, K, V, o)), art.cuda_source, art.dyn_smem_bytes, ws_nw, err))
-                    except Exception:
-                        continue
         rows.append(_finalize_operator(
             "GQA Forward", "B1 H32 G8 S4096 D128", flops,
             best_def[1], best_ora[1], best_lp[1],
@@ -695,7 +715,9 @@ def run_strongest_vs_strongest_suite(
     # ------------------------------------------------------------------
     # 4. Hopper FP8 FA3 D=128 (Native TileLang RS CRASH -> Strongest Compilable SS vs LayPipe F2-RS)
     # ------------------------------------------------------------------
-    if _want("fa3_fp8"):
+    if _want("fa3_fp8") and not hw.supports_fp8_tensorcore:
+        print(f"[SKIP] FP8 FA3 D=128 requires FP8 Tensor Cores (unsupported on {hw.arch})", flush=True)
+    elif _want("fa3_fp8"):
         torch.manual_seed(104)
         B, H, S, D = 4, 32, 2048, 128
         Q = (torch.randn((B, H, S, D), device="cuda", dtype=torch.float16) * 0.5).to(torch.float8_e4m3fn)
@@ -787,7 +809,9 @@ def run_strongest_vs_strongest_suite(
     # ------------------------------------------------------------------
     # 5. DeepSeek-V3 FP8-KV MLA Decode (Same source, sweep block_N x threads)
     # ------------------------------------------------------------------
-    if _want("mla"):
+    if _want("mla") and not hw.supports_fp8_tensorcore:
+        print(f"[SKIP] DeepSeek FP8-KV MLA requires FP8 Tensor Cores (unsupported on {hw.arch})", flush=True)
+    elif _want("mla"):
         torch.manual_seed(105)
         Bm, Hm, Skv, Dk, Dpe = 64, 128, 2048, 512, 64
         q_nope = torch.randn((Bm, Hm, Dk), device="cuda", dtype=torch.float16) * 0.25
@@ -897,9 +921,8 @@ def run_strongest_vs_strongest_suite(
                 wf_eid = ext_lp.buffer_to_edge_ids["Wf_s"][0]
             except Exception:
                 continue
-            ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
             for d_stg in (2, 3, 4):
-                for topo, nw, pr_, cr_ in [("single_wg", th // 32, None, None), (ws_topo, ws_nw, pr, cr)]:
+                for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
                     try:
                         art = backend.lower_from_joint_plan(
                             raw_lp, ext_lp,
@@ -996,9 +1019,8 @@ def run_strongest_vs_strongest_suite(
                 in_eid = ext_lp.buffer_to_edge_ids["input_buf"][0]
             except Exception:
                 continue
-            ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
             for d_stg in (2, 3, 4):
-                for topo, nw, pr_, cr_ in [("single_wg", th // 32, None, None), (ws_topo, ws_nw, pr, cr)]:
+                for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
                     try:
                         art = backend.lower_from_joint_plan(
                             raw_lp, ext_lp,
@@ -1087,9 +1109,8 @@ def run_strongest_vs_strongest_suite(
                 ext_lp = extract_tile_flow_from_prim_func(raw_lp)
             except Exception:
                 continue
-            ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
             for d_stg in (1, 2, 3, 4):
-                for topo, nw, pr_, cr_ in [("single_wg", th // 32, None, None), (ws_topo, ws_nw, pr, cr)]:
+                for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
                     if topo.startswith("ws_") and d_stg < 2:
                         continue
                     try:
@@ -1159,9 +1180,8 @@ def run_strongest_vs_strongest_suite(
                 ext_lp = extract_tile_flow_from_prim_func(raw_lp)
             except Exception:
                 continue
-            ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
             for d_stg in (1, 2, 3, 4):
-                for topo, nw, pr_, cr_ in [("single_wg", th // 32, None, None), (ws_topo, ws_nw, pr, cr)]:
+                for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
                     if topo.startswith("ws_") and d_stg < 2:
                         continue
                     try:
@@ -1224,9 +1244,8 @@ def run_strongest_vs_strongest_suite(
                 ext_lp = extract_tile_flow_from_prim_func(raw_lp)
             except Exception:
                 continue
-            ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
             for d_stg in (2, 3, 4):
-                for topo, nw, pr_, cr_ in [("single_wg", th // 32, None, None), (ws_topo, ws_nw, pr, cr)]:
+                for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
                     try:
                         art = backend.lower_from_joint_plan(
                             raw_lp, ext_lp,
@@ -1273,7 +1292,9 @@ def run_strongest_vs_strongest_suite(
     # ------------------------------------------------------------------
     # 11. Hopper FP8 GEMM 4096^3 (OverlapPlaner/gemm_fp8.py full tile grid + Triton)
     # ------------------------------------------------------------------
-    if _want("gemm_fp8"):
+    if _want("gemm_fp8") and not hw.supports_fp8_tensorcore:
+        print(f"[SKIP] Hopper FP8 GEMM requires FP8 Tensor Cores (unsupported on {hw.arch})", flush=True)
+    elif _want("gemm_fp8"):
         torch.manual_seed(111)
         Mg, Ng, Kg = 4096, 4096, 4096
         Ag8 = (torch.randn((Mg, Kg), device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
@@ -1396,9 +1417,8 @@ def run_strongest_vs_strongest_suite(
                 ext_lp = extract_tile_flow_from_prim_func(raw_lp)
             except Exception:
                 continue
-            ws_topo, ws_nw, pr, cr = _ws_regs_for_threads(th)
             for d_stg in (2, 3, 4):
-                for topo, nw, pr_, cr_ in [("single_wg", th // 32, None, None), (ws_topo, ws_nw, pr, cr)]:
+                for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
                     try:
                         art = backend.lower_from_joint_plan(
                             raw_lp, ext_lp,
@@ -1442,10 +1462,27 @@ def format_strongest_markdown(rows: List[StrongestRow]) -> str:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    from laypipe.schedule.verifier import detect_gpu_arch
+
+    parser = argparse.ArgumentParser(description="LayPipe Strongest-vs-Strongest Benchmark Suite")
+    parser.add_argument("--ops", nargs="*", default=None, help="Optional subset of operator keys")
+    parser.add_argument("--trials", type=int, default=6, help="Interleaved trials per seed")
+    parser.add_argument("--iters", type=int, default=3, help="CUDA Graph iterations per trial")
+    parser.add_argument("--out", type=str, default="", help="Output JSON path")
+    args = parser.parse_args()
+
+    arch = detect_gpu_arch()
+    out_path = args.out or f"/tmp/strongest_vs_strongest_{arch}.json"
+
     t0 = time.time()
-    out_rows = run_strongest_vs_strongest_suite(trials_per_seed=6, graph_iters=3)
+    out_rows = run_strongest_vs_strongest_suite(
+        trials_per_seed=args.trials, graph_iters=args.iters, only_ops=args.ops
+    )
     print("\n=== STRONGEST-VS-STRONGEST MARKDOWN ===", flush=True)
     print(format_strongest_markdown(out_rows), flush=True)
     print(f"\nTotal wall time: {time.time() - t0:.1f}s", flush=True)
-    with open("/tmp/strongest_vs_strongest_h100.json", "w") as f:
+    with open(out_path, "w") as f:
         json.dump([asdict(r) for r in out_rows], f, indent=2)
+    print(f"Saved JSON to {out_path}", flush=True)

@@ -136,8 +136,9 @@ def _pareto_filter_candidates(cands: list[StopCandidate]) -> tuple[StopCandidate
 class BoundedPermPropagator:
     """Bounded Permutation Propagation (BPP) 4-stage engine coupled to CopyAnalyzer."""
 
-    def __init__(self, fix_smem_toll_cyc: float = 48.0) -> None:
+    def __init__(self, fix_smem_toll_cyc: float = 48.0, supports_tma: bool = True) -> None:
         self.fix_smem_toll_cyc = fix_smem_toll_cyc
+        self.supports_tma = bool(supports_tma)
 
     def run(self, fg: TileFlowGraph) -> BppPlanBundle:
         init = AnchorFirstInitializer.initialize(fg)
@@ -265,7 +266,9 @@ class BoundedPermPropagator:
                 a_smem = hbm_orig.to_f2_matrix()
                 num_bits = a_smem.num_rows
                 g2s_id = HierarchicalCopyAnalyzer.analyze_g2s(
-                    F2Matrix.identity(num_bits), elem_bits=elem_bits
+                    F2Matrix.identity(num_bits),
+                    elem_bits=elem_bits,
+                    supports_tma=self.supports_tma,
                 )
                 s2r_target = dst_node.s2r_layout or conflict.m_dst
                 phi_s2r = a_smem @ s2r_target.matrix
@@ -307,6 +310,7 @@ class BoundedPermPropagator:
                     * traffic
                     + store_pen
                 )
+                async_ring_proto = "merged_ring_mbarrier" if self.supports_tma else "cp_async_ring"
                 cands.append(
                     StopCandidate(
                         stop_point="stop1a_s2r",
@@ -316,7 +320,7 @@ class BoundedPermPropagator:
                             stop_point="stop1a_s2r",
                             version_count=3 if g2s_id.can_cp_async else 1,
                             storage_scope="shared.dyn",
-                            sync_protocol="merged_ring_mbarrier" if g2s_id.can_cp_async else "explicit_bar_cvt",
+                            sync_protocol=async_ring_proto if g2s_id.can_cp_async else "explicit_bar_cvt",
                             absorption=s2r_rep,
                             common_swizzle=sw_params,
                             store_vec_bytes=store_vec,
@@ -385,7 +389,9 @@ class BoundedPermPropagator:
                     )
                     # Check unpacked G2S vs prepacked G2S + S2R:
                     g2s_packed = HierarchicalCopyAnalyzer.analyze_g2s(
-                        F2Matrix.identity(a_new.num_rows), elem_bits=elem_bits
+                        F2Matrix.identity(a_new.num_rows),
+                        elem_bits=elem_bits,
+                        supports_tma=self.supports_tma,
                     )
                     phi_packed = a_new @ conflict.m_dst.matrix
                     s2r_packed = HierarchicalCopyAnalyzer.analyze_s2r(
@@ -413,7 +419,7 @@ class BoundedPermPropagator:
                                 stop_point="stop2_prepack_hbm",
                                 version_count=4 if g2s_packed.can_tma else 3,
                                 storage_scope="shared.dyn",
-                                sync_protocol="merged_ring_mbarrier",
+                                sync_protocol="merged_ring_mbarrier" if self.supports_tma else "cp_async_ring",
                                 absorption=s2r_packed,
                                 repack_matrix_a=a_new,
                                 store_vec_bytes=store_vec,
@@ -541,7 +547,9 @@ class BoundedPermPropagator:
         hbm = load_node.boundary_attr.hbm_map if load_node.boundary_attr else None
         num_bits = len(hbm.bit_strides_units) if hbm is not None else fo.consumer_layouts[0].matrix.num_rows
         g2s_primary = HierarchicalCopyAnalyzer.analyze_g2s(
-            F2Matrix.identity(num_bits), elem_bits=elem_bits
+            F2Matrix.identity(num_bits),
+            elem_bits=elem_bits,
+            supports_tma=self.supports_tma,
         )
         carrier = CarrierSpec(
             edge_id=fo.consumer_edges[0],
@@ -549,7 +557,7 @@ class BoundedPermPropagator:
             stop_point="fanout_decouple",
             version_count=3 if g2s_primary.can_cp_async else 1,
             storage_scope="shared.dyn",
-            sync_protocol="merged_ring_mbarrier",
+            sync_protocol="merged_ring_mbarrier" if self.supports_tma else "cp_async_ring",
             absorption=g2s_primary,
         )
         return BppFanOutResult(

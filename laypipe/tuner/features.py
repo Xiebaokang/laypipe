@@ -10,7 +10,11 @@ import numpy as np
 
 from laypipe.ir import JointPlan, TileFlowGraph
 from laypipe.schedule import VerificationReport
-from laypipe.tuner.interval_mcm import SIX_HARDWARE_REGIMES, evaluate_plan_regimes
+from laypipe.tuner.interval_mcm import (
+    HardwareRegime,
+    SIX_HARDWARE_REGIMES,
+    evaluate_plan_regimes,
+)
 from laypipe.tuner.ptxas_gate import PtxasResourceLedger
 
 STOP_POINTS: tuple[str, ...] = (
@@ -100,13 +104,15 @@ def extract_joint_features(
     report: VerificationReport,
     ledger: PtxasResourceLedger | None = None,
     regime_cycles: tuple[float, ...] | None = None,
+    regimes: Sequence[HardwareRegime] | None = None,
 ) -> FeatureExtractionResult:
     """Extract the full symmetric joint feature vector phi(x) for Gray-Box BO."""
+    active_regimes = tuple(regimes) if regimes is not None else SIX_HARDWARE_REGIMES
     if regime_cycles is None:
-        if len(plan.predicted_regime_cycles) == len(SIX_HARDWARE_REGIMES):
+        if len(plan.predicted_regime_cycles) == len(active_regimes):
             regime_cycles = plan.predicted_regime_cycles
         else:
-            regime_cycles, _ = evaluate_plan_regimes(fg, plan, report, SIX_HARDWARE_REGIMES)
+            regime_cycles, _ = evaluate_plan_regimes(fg, plan, report, active_regimes)
 
     carriers = list(plan.carriers.values())
     n_edges = max(1, len(carriers))
@@ -195,8 +201,10 @@ def extract_joint_features(
 
     cliff_reg = max(1, report.reg_2cta_cliff)
     reg_margin_2cta = (cliff_reg - actual_reg) / float(cliff_reg)
-    smem_margin_2cta = (116_224.0 - actual_smem) / 116_224.0
-    smem_margin_cap = (232_448.0 - actual_smem) / 232_448.0
+    smem_cap = max(1.0, float(report.total_smem_bytes + report.smem_margin_cap))
+    smem_2cta = max(1.0, float(report.total_smem_bytes + report.smem_margin_2cta))
+    smem_margin_2cta = (smem_2cta - actual_smem) / smem_2cta
+    smem_margin_cap = (smem_cap - actual_smem) / smem_cap
     is_1cta = 1.0 if actual_cta <= 1 else 0.0
 
     # 6. Multi-regime Max-Plus & TMA sensitivity

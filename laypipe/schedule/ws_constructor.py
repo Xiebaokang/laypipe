@@ -13,6 +13,7 @@ from laypipe.schedule.verifier import (
     HopperHardwareSpec,
     UnifiedVerifier,
     VerificationReport,
+    get_hardware_spec,
 )
 
 
@@ -66,6 +67,32 @@ class ScheduleSpaceConfig:
         kwargs.setdefault("ring_slot_policy", policy)
         return cls(**kwargs)
 
+    @classmethod
+    def for_arch(
+        cls,
+        arch: str = "auto",
+        backend: str = "tilelang",
+        **kwargs,
+    ) -> "ScheduleSpaceConfig":
+        """Build an architecture-aware schedule search space (Hopper sm_90a vs Ampere sm_80).
+
+        On architectures without Hopper Warp Specialization (e.g. A100 `sm_80`), this
+        automatically excludes `ws_*` topologies, `setmaxnreg` profiles, and Post-WS async
+        WGMMA schedules, focusing the search budget on `single_wg`/`overlap` `cp.async`
+        multi-stage pipelines and algebraic layout/scope transformations.
+        """
+        hw = get_hardware_spec(arch)
+        if not hw.supports_warp_specialization:
+            kwargs.setdefault("topologies", ("single_wg", "overlap"))
+            kwargs.setdefault("stage_depths", (1, 2, 3, 4, 5))
+            kwargs.setdefault("ws_reg_profiles", ())
+            kwargs.setdefault("post_ws_schedules", ("none",))
+            kwargs.setdefault("ring_slot_policy", hw.default_ring_slot_policy)
+        else:
+            policy = "full_stages" if backend.lower() == "tilelang" else "cp_async_minus_one"
+            kwargs.setdefault("ring_slot_policy", policy)
+        return cls(**kwargs)
+
 
 def _slots_for_stage(stage_depth: int, policy: str, is_ws: bool) -> int:
     if stage_depth <= 1:
@@ -90,6 +117,8 @@ def _default_edge_carrier(
     edge: FlowEdge,
     stage_depth: int,
     ring_slots: int,
+    *,
+    supports_tma: bool = True,
 ) -> CarrierSpec:
     """Construct a physically-grounded default CarrierSpec for a non-conflict edge."""
     src_node = fg.nodes[edge.src_op]
@@ -104,8 +133,9 @@ def _default_edge_carrier(
                 g2s_rep = HierarchicalCopyAnalyzer.analyze_g2s(
                     F2Matrix.identity(len(hbm.bit_strides_units)),
                     elem_bits=src_node.boundary_attr.elem_bits,
+                    supports_tma=supports_tma,
                 )
-                can_async = g2s_rep.can_cp_async or g2s_rep.can_tma
+                can_async = g2s_rep.can_cp_async or (supports_tma and g2s_rep.can_tma)
         if stage_depth <= 1 and dst_node.op_kind not in ("wgmma",):
             # Lightweight single-stage direct register load (preserves Exp 1B!)
             return CarrierSpec(
@@ -124,7 +154,7 @@ def _default_edge_carrier(
                 stop_point="stop1c_g2s",
                 version_count=ring_slots,
                 storage_scope="shared.dyn",
-                sync_protocol="merged_ring_mbarrier",
+                sync_protocol="merged_ring_mbarrier" if supports_tma else "cp_async_ring",
                 absorption=g2s_rep,
             )
         return CarrierSpec(
@@ -180,7 +210,7 @@ class SymmetricScheduleConstructor:
     ) -> None:
         self.hw = hw
         self.verifier = UnifiedVerifier(hw)
-        self.propagator = propagator or BoundedPermPropagator()
+        self.propagator = propagator or BoundedPermPropagator(supports_tma=hw.supports_tma)
 
     def construct(
         self,
@@ -255,6 +285,9 @@ class SymmetricScheduleConstructor:
                     for stage_depth in cfg.stage_depths:
                         for topology in cfg.topologies:
                             is_ws = topology.startswith("ws_")
+                            # Skip Hopper WS topologies on non-WS architectures (e.g. A100 sm_80)
+                            if is_ws and not self.hw.supports_warp_specialization:
+                                continue
                             # Skip ws_* when stage_depth == 1 (WS requires >=2 ring slots)
                             if is_ws and stage_depth < 2:
                                 continue
@@ -266,7 +299,12 @@ class SymmetricScheduleConstructor:
                             for prod_reg, cons_reg in reg_profiles:
                                 pws_options = (
                                     cfg.post_ws_schedules
-                                    if (is_ws and stage_depth >= 2 and cfg.post_ws_schedules)
+                                    if (
+                                        is_ws
+                                        and self.hw.supports_warp_specialization
+                                        and stage_depth >= 2
+                                        and cfg.post_ws_schedules
+                                    )
                                     else ("none",)
                                 )
                                 for pws_sched in pws_options:
@@ -380,13 +418,19 @@ class SymmetricScheduleConstructor:
                     if (
                         base_cs.absorption is not None
                         and base_cs.absorption.path_kind in ("G2S", "G2R")
-                        and not (base_cs.absorption.can_cp_async or base_cs.absorption.can_tma)
+                        and not (
+                            base_cs.absorption.can_cp_async
+                            or (self.hw.supports_tma and base_cs.absorption.can_tma)
+                        )
                     ):
                         can_async_ring = False
                     # Marlin 4-bit compressed SMEM naturally supports deep 4-stage async ring
                     ver = ring_slots if (can_async_ring and stage_depth >= 2) else 1
+                    async_proto = (
+                        "merged_ring_mbarrier" if self.hw.supports_tma else "cp_async_ring"
+                    )
                     sync = (
-                        "merged_ring_mbarrier"
+                        async_proto
                         if (can_async_ring and ver >= 2)
                         else ("explicit_bar_cvt" if base_cs.stop_point == "stop0_cvt" else "none")
                     )
@@ -413,13 +457,16 @@ class SymmetricScheduleConstructor:
                 fo = fanout_edge_map[eid]
                 if decouple_fanout:
                     ver = ring_slots if (fo.restores_async_g2s and stage_depth >= 2) else 1
+                    async_proto = (
+                        "merged_ring_mbarrier" if self.hw.supports_tma else "cp_async_ring"
+                    )
                     carriers[eid] = CarrierSpec(
                         edge_id=eid,
                         carrier_kind="DecoupledFanOut",
                         stop_point="fanout_decouple",
                         version_count=ver,
                         storage_scope="shared.dyn",
-                        sync_protocol="merged_ring_mbarrier" if ver >= 2 else "none",
+                        sync_protocol=async_proto if ver >= 2 else "none",
                         absorption=fo.decoupled_carrier.absorption,
                     )
                 else:
@@ -459,7 +506,9 @@ class SymmetricScheduleConstructor:
                 continue
 
             # 4. Standard edge
-            carriers[eid] = _default_edge_carrier(fg, edge, stage_depth, ring_slots)
+            carriers[eid] = _default_edge_carrier(
+                fg, edge, stage_depth, ring_slots, supports_tma=self.hw.supports_tma
+            )
 
         # Build concise human-readable plan tag
         tag_parts = []

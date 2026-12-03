@@ -16,6 +16,33 @@ import tvm_ffi
 
 from laypipe._ffi import load_tilelang_plugin
 from laypipe.ir import JointPlan
+from laypipe.schedule.verifier import detect_gpu_arch, get_hardware_spec
+
+
+def _resolve_target_arch(target: Any) -> str:
+    """Resolve concrete CUDA SM arch string (e.g. 'sm_90a', 'sm_80') from a TileLang/TVM target."""
+    arch_str = ""
+    if isinstance(target, tvm.target.Target):
+        try:
+            arch_str = str(target.arch) if getattr(target, "arch", None) else ""
+        except Exception:
+            arch_str = ""
+        if not arch_str:
+            m = re.search(r"sm_\d+a?", str(target))
+            if m:
+                arch_str = m.group(0)
+    elif isinstance(target, dict):
+        arch_str = str(target.get("arch", "") or "")
+    elif isinstance(target, str):
+        m = re.search(r"sm_\d+a?", target.lower())
+        if m:
+            arch_str = m.group(0)
+    if not arch_str:
+        arch_str = detect_gpu_arch()
+    arch_low = arch_str.lower().strip()
+    if arch_low == "sm_90":
+        return "sm_90a"
+    return arch_low
 
 
 def extract_tilelang_dyn_smem_bytes(host_source: str, cuda_source: str) -> int:
@@ -54,9 +81,11 @@ class LoweredTileLangArtifact:
 class TileLangBackendA:
     """Zero-intrusion deterministic Backend A driving clean upstream TileLang."""
 
-    def __init__(self, target: str = "cuda") -> None:
+    def __init__(self, target: Any = "cuda") -> None:
         load_tilelang_plugin()
         self.target = target
+        self.arch = _resolve_target_arch(target)
+        self.hw = get_hardware_spec(self.arch)
         self._extract_summary_fn = tvm_ffi.get_global_func(
             "laypipe.tilelang.extract_tir_summary"
         )
@@ -136,7 +165,7 @@ class TileLangBackendA:
         """Run upstream TileLang ProducerConsumerWarpSpecialized then LayPipe's generic C++
         Post-WS Async WGMMA / Inter-WG Ping-Pong pass (zero upstream TileLang edits).
         """
-        if post_ws_schedule == "none":
+        if post_ws_schedule == "none" or not self.hw.supports_warp_specialization:
             return func
         sym = "main"
         if func.attrs and "global_symbol" in func.attrs:
@@ -188,30 +217,35 @@ class TileLangBackendA:
             if pipeline_num_stages is not None
             else (0 if plan.pipeline_stages <= 1 else int(plan.pipeline_stages))
         )
-        # Map JointPlan WS topology -> consumer thread extent & setmaxnreg quotas generically
+        # Map JointPlan WS topology -> consumer thread extent & setmaxnreg quotas generically.
+        # On architectures without Hopper Warp Specialization (e.g. Ampere A100 sm_80),
+        # disable WS / setmaxnreg / Post-WS WGMMA cleanly so all Ampere cp.async + mma.sync
+        # pipelines and algebraic layout/scope passes lower safely without Hopper-only ops.
+        use_ws = plan.topology.startswith("ws_") and self.hw.supports_warp_specialization
         target_consumer_threads = -1
-        prod_reg = int(ws_producer_reg) if ws_producer_reg is not None else 0
-        cons_reg = int(ws_consumer_reg) if ws_consumer_reg is not None else 0
-        if plan.topology in ("ws_1p_1c", "ws_1cons"):
-            target_consumer_threads = 128
-        elif plan.topology in ("ws_1p_2c", "ws_2cons"):
-            target_consumer_threads = 256
-        elif plan.topology in ("ws_1p_3c", "ws_3cons"):
-            target_consumer_threads = 384
-        if plan.topology.startswith("ws_") and (prod_reg == 0 or cons_reg == 0):
-            # Infer from JointPlan node_states reg_quota if explicitly specified
-            p_regs = [
-                ns.reg_quota for ns in plan.node_states.values()
-                if ns.op_kind == "load" and ns.reg_quota is not None and 24 <= ns.reg_quota <= 240
-            ]
-            c_regs = [
-                ns.reg_quota for ns in plan.node_states.values()
-                if ns.op_kind != "load" and ns.reg_quota is not None and 24 <= ns.reg_quota <= 240
-            ]
-            if prod_reg == 0 and p_regs:
-                prod_reg = int(min(p_regs))
-            if cons_reg == 0 and c_regs:
-                cons_reg = int(max(c_regs))
+        prod_reg = int(ws_producer_reg) if (use_ws and ws_producer_reg is not None) else 0
+        cons_reg = int(ws_consumer_reg) if (use_ws and ws_consumer_reg is not None) else 0
+        if use_ws:
+            if plan.topology in ("ws_1p_1c", "ws_1cons"):
+                target_consumer_threads = 128
+            elif plan.topology in ("ws_1p_2c", "ws_2cons"):
+                target_consumer_threads = 256
+            elif plan.topology in ("ws_1p_3c", "ws_3cons"):
+                target_consumer_threads = 384
+            if prod_reg == 0 or cons_reg == 0:
+                # Infer from JointPlan node_states reg_quota if explicitly specified
+                p_regs = [
+                    ns.reg_quota for ns in plan.node_states.values()
+                    if ns.op_kind == "load" and ns.reg_quota is not None and 24 <= ns.reg_quota <= 240
+                ]
+                c_regs = [
+                    ns.reg_quota for ns in plan.node_states.values()
+                    if ns.op_kind != "load" and ns.reg_quota is not None and 24 <= ns.reg_quota <= 240
+                ]
+                if prod_reg == 0 and p_regs:
+                    prod_reg = int(min(p_regs))
+                if cons_reg == 0 and c_regs:
+                    cons_reg = int(max(c_regs))
 
         func_after, tir_before, tir_after = self.apply_deterministic_pass(
             func,
@@ -226,7 +260,7 @@ class TileLangBackendA:
             ws_consumer_reg=cons_reg,
         )
 
-        if plan.topology.startswith("ws_") and plan.post_ws_schedule != "none":
+        if use_ws and plan.post_ws_schedule != "none":
             func_after = self.apply_post_ws_schedule(
                 func_after,
                 post_ws_schedule=plan.post_ws_schedule,
@@ -234,8 +268,9 @@ class TileLangBackendA:
             tir_after = self.extract_tir_summary(func_after)
 
         # Deterministic pass configs: disable heuristic auto-WS unless JointPlan requests ws_*
+        # on a Warp-Specialization-capable architecture (Hopper sm_90a+).
         pass_configs = {
-            "tl.disable_warp_specialized": (not plan.topology.startswith("ws_")),
+            "tl.disable_warp_specialized": (not use_ws),
         }
         if extra_pass_configs:
             pass_configs.update(extra_pass_configs)

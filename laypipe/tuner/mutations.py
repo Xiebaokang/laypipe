@@ -55,8 +55,10 @@ def _apply_stage_to_carriers(
     new_stage: int,
     *,
     is_ws: bool,
+    supports_tma: bool = True,
 ) -> dict[int, CarrierSpec]:
     slots = 1 if new_stage <= 1 else (new_stage if is_ws else max(1, new_stage - 1))
+    async_proto = "merged_ring_mbarrier" if supports_tma else "cp_async_ring"
     out: dict[int, CarrierSpec] = {}
     for eid, cs in carriers.items():
         if cs.storage_scope == "shared.dyn" and cs.carrier_kind in (
@@ -64,7 +66,7 @@ def _apply_stage_to_carriers(
             "DecoupledFanOut",
             "PrepackHBM",
         ):
-            sync = "merged_ring_mbarrier" if slots >= 2 else "none"
+            sync = async_proto if slots >= 2 else "none"
             out[eid] = dataclasses.replace(cs, version_count=slots, sync_protocol=sync)
         else:
             out[eid] = cs
@@ -85,8 +87,13 @@ class SymmetricMutationEngine:
         self.verifier = verifier or UnifiedVerifier()
         self.bpp_bundle = bpp_bundle
         self.stage_choices = stage_choices
-        self.topology_choices = topology_choices
-        self.ws_reg_profiles = ws_reg_profiles
+        if not self.verifier.hw.supports_warp_specialization:
+            non_ws = tuple(t for t in topology_choices if not t.startswith("ws_"))
+            self.topology_choices = non_ws if non_ws else ("single_wg", "overlap")
+            self.ws_reg_profiles = ()
+        else:
+            self.topology_choices = topology_choices
+            self.ws_reg_profiles = ws_reg_profiles
         self._conflict_choices: dict[int, tuple[StopCandidate, ...]] = {}
         if bpp_bundle is not None:
             for cr in bpp_bundle.conflict_results:
@@ -156,10 +163,13 @@ class SymmetricMutationEngine:
     def _move_stage(self, parent: JointPlan) -> list[JointPlan]:
         out: list[JointPlan] = []
         is_ws = parent.topology.startswith("ws_")
+        supports_tma = self.verifier.hw.supports_tma
         for d in self.stage_choices:
             if d == parent.pipeline_stages or (is_ws and d < 2):
                 continue
-            new_carriers = _apply_stage_to_carriers(parent.carriers, d, is_ws=is_ws)
+            new_carriers = _apply_stage_to_carriers(
+                parent.carriers, d, is_ws=is_ws, supports_tma=supports_tma
+            )
             out.append(
                 dataclasses.replace(
                     parent,
@@ -173,10 +183,14 @@ class SymmetricMutationEngine:
 
     def _move_wg_role(self, fg: TileFlowGraph, parent: JointPlan) -> list[JointPlan]:
         out: list[JointPlan] = []
+        supports_ws = self.verifier.hw.supports_warp_specialization
+        supports_tma = self.verifier.hw.supports_tma
         for topo in self.topology_choices:
             if topo == parent.topology:
                 continue
             is_ws = topo.startswith("ws_")
+            if is_ws and not supports_ws:
+                continue
             if is_ws and parent.pipeline_stages < 2:
                 continue
             warps = 8 if topo == "ws_1cons" else (12 if topo == "ws_2cons" else (16 if topo == "ws_3cons" else parent.num_warps))
@@ -193,7 +207,10 @@ class SymmetricMutationEngine:
                         rq = cons_r
                     new_nodes[op_id] = dataclasses.replace(ns, warpgroup_id=wg, reg_quota=rq)
                 new_carriers = _apply_stage_to_carriers(
-                    parent.carriers, parent.pipeline_stages, is_ws=is_ws
+                    parent.carriers,
+                    parent.pipeline_stages,
+                    is_ws=is_ws,
+                    supports_tma=supports_tma,
                 )
                 out.append(
                     dataclasses.replace(
@@ -241,10 +258,13 @@ class SymmetricMutationEngine:
                 if nv < 1 or nv > 4:
                     continue
                 new_carriers = dict(parent.carriers)
+                async_proto = (
+                    "merged_ring_mbarrier" if self.verifier.hw.supports_tma else "cp_async_ring"
+                )
                 new_carriers[eid] = dataclasses.replace(
                     cs,
                     version_count=nv,
-                    sync_protocol="merged_ring_mbarrier" if nv >= 2 else "none",
+                    sync_protocol=async_proto if nv >= 2 else "none",
                 )
                 out.append(
                     dataclasses.replace(
@@ -298,7 +318,10 @@ class SymmetricMutationEngine:
                 new_carriers = dict(parent.carriers)
                 new_carriers[eid] = sc.carrier_spec
                 new_carriers = _apply_stage_to_carriers(
-                    new_carriers, parent.pipeline_stages, is_ws=is_ws
+                    new_carriers,
+                    parent.pipeline_stages,
+                    is_ws=is_ws,
+                    supports_tma=self.verifier.hw.supports_tma,
                 )
                 repacks = _recompute_repacks(
                     parent,
@@ -356,13 +379,16 @@ class SymmetricMutationEngine:
                 )
             else:
                 slots = max(1, parent.pipeline_stages - 1) if parent.pipeline_stages >= 2 else 1
+                async_proto = (
+                    "merged_ring_mbarrier" if self.verifier.hw.supports_tma else "cp_async_ring"
+                )
                 new_carriers[eid] = CarrierSpec(
                     edge_id=eid,
                     carrier_kind="RingSMEM",
                     stop_point="stop1a_s2r",
                     version_count=slots,
                     storage_scope="shared.dyn",
-                    sync_protocol="merged_ring_mbarrier" if slots >= 2 else "none",
+                    sync_protocol=async_proto if slots >= 2 else "none",
                     absorption=cs.absorption,
                     common_swizzle=(3, 3, 3),
                 )
@@ -400,13 +426,16 @@ class SymmetricMutationEngine:
                 )
             else:
                 slots = parent.pipeline_stages if is_ws else max(2, parent.pipeline_stages - 1)
+                async_proto = (
+                    "merged_ring_mbarrier" if self.verifier.hw.supports_tma else "cp_async_ring"
+                )
                 new_carriers[eid0] = CarrierSpec(
                     edge_id=eid0,
                     carrier_kind="DecoupledFanOut",
                     stop_point="fanout_decouple",
                     version_count=slots,
                     storage_scope="shared.dyn",
-                    sync_protocol="merged_ring_mbarrier",
+                    sync_protocol=async_proto,
                     absorption=cur.absorption,
                 )
             out.append(
@@ -439,11 +468,19 @@ class SymmetricMutationEngine:
             )
 
             # Simultaneously jump topology/reg_quota & stage depth
-            target_configs = (
-                [("overlap", 2, 255, 255), ("ws_1cons", 2, 40, 232), ("ws_2cons", 2, 24, 240)]
-                if flip_to_ss
-                else [("ws_2cons", 3, 24, 240), ("ws_1cons", 3, 40, 232), ("single_wg", 2, 255, 255)]
-            )
+            if self.verifier.hw.supports_warp_specialization:
+                target_configs = (
+                    [("overlap", 2, 255, 255), ("ws_1cons", 2, 40, 232), ("ws_2cons", 2, 24, 240)]
+                    if flip_to_ss
+                    else [("ws_2cons", 3, 24, 240), ("ws_1cons", 3, 40, 232), ("single_wg", 2, 255, 255)]
+                )
+            else:
+                # Non-WS architectures (e.g. A100 sm_80): couple RS<->SS with cp.async stage depth
+                target_configs = (
+                    [("overlap", 2, 255, 255), ("single_wg", 2, 255, 255), ("single_wg", 3, 255, 255)]
+                    if flip_to_ss
+                    else [("single_wg", 3, 255, 255), ("single_wg", 4, 255, 255), ("overlap", 2, 255, 255)]
+                )
             for topo, stage_d, prod_r, cons_r in target_configs:
                 is_ws = topo.startswith("ws_")
                 warps = 8 if topo == "ws_1cons" else (12 if topo == "ws_2cons" else parent.num_warps)
@@ -458,7 +495,12 @@ class SymmetricMutationEngine:
                         rq = cons_r
                     new_nodes[op_id] = dataclasses.replace(ns, warpgroup_id=wg, reg_quota=rq)
 
-                new_carriers = _apply_stage_to_carriers(parent.carriers, stage_d, is_ws=is_ws)
+                new_carriers = _apply_stage_to_carriers(
+                    parent.carriers,
+                    stage_d,
+                    is_ws=is_ws,
+                    supports_tma=self.verifier.hw.supports_tma,
+                )
                 new_carriers[eid] = new_cs
                 mode_lbl = "SS" if flip_to_ss else "RS"
                 out.append(
@@ -492,7 +534,12 @@ class SymmetricMutationEngine:
                         continue
                     new_carriers = dict(parent.carriers)
                     new_carriers[eid] = sc.carrier_spec
-                    new_carriers = _apply_stage_to_carriers(new_carriers, d, is_ws=is_ws)
+                    new_carriers = _apply_stage_to_carriers(
+                        new_carriers,
+                        d,
+                        is_ws=is_ws,
+                        supports_tma=self.verifier.hw.supports_tma,
+                    )
                     repacks = _recompute_repacks(
                         parent,
                         new_carriers,
@@ -517,7 +564,12 @@ class SymmetricMutationEngine:
             for d in self.stage_choices:
                 if d == parent.pipeline_stages or (is_ws and d < 2):
                     continue
-                new_carriers = _apply_stage_to_carriers(parent.carriers, d, is_ws=is_ws)
+                new_carriers = _apply_stage_to_carriers(
+                    parent.carriers,
+                    d,
+                    is_ws=is_ws,
+                    supports_tma=self.verifier.hw.supports_tma,
+                )
                 if cs.storage_scope == "shared.dyn":
                     # Evict from SMEM ring to unlock deeper pipeline (Exp 2A s=4!)
                     new_carriers[eid] = CarrierSpec(
@@ -532,13 +584,16 @@ class SymmetricMutationEngine:
                 else:
                     # Move into SMEM ring when increasing pipeline stages (Exp 1A/4 s=3!)
                     slots = d if is_ws else max(1, d - 1)
+                    async_proto = (
+                        "merged_ring_mbarrier" if self.verifier.hw.supports_tma else "cp_async_ring"
+                    )
                     new_carriers[eid] = CarrierSpec(
                         edge_id=eid,
                         carrier_kind="RingSMEM",
                         stop_point="stop1a_s2r",
                         version_count=slots,
                         storage_scope="shared.dyn",
-                        sync_protocol="merged_ring_mbarrier" if slots >= 2 else "none",
+                        sync_protocol=async_proto if slots >= 2 else "none",
                         absorption=cs.absorption,
                         common_swizzle=(3, 3, 3),
                     )

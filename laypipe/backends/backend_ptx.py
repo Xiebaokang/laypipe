@@ -1,6 +1,6 @@
-"""Backend B: Standalone zero-external-compiler PTX emitter & direct ptxas verifier (sm_90a).
+"""Backend B: Standalone zero-external-compiler PTX emitter & direct ptxas verifier (sm_90a / sm_80).
 
-Emits bit-exact Hopper sm_90a PTX directly from LayPipe's F2Matrix A_new^{-1}
+Emits bit-exact Hopper (sm_90a) or Ampere (sm_80) PTX directly from LayPipe's F2Matrix A_new^{-1}
 with ZERO dependency on TileLang or Triton, compiling directly through `ptxas`.
 """
 
@@ -13,6 +13,7 @@ import tempfile
 from dataclasses import dataclass
 
 from laypipe.algebra import F2Matrix
+from laypipe.schedule.verifier import detect_gpu_arch
 from laypipe.tuner.ptxas_gate import parse_ptxas_verbose
 
 
@@ -31,10 +32,15 @@ class PtxBackendArtifact:
 
 
 class PtxDirectBackendB:
-    """Independent Backend B emitting direct sm_90a PTX from F2Matrix without TileLang/Triton."""
+    """Independent Backend B emitting direct sm_90a / sm_80 PTX from F2Matrix without TileLang/Triton."""
 
-    def __init__(self, arch: str = "sm_90a") -> None:
-        self.arch = arch
+    def __init__(self, arch: str = "auto") -> None:
+        raw_arch = arch.strip()
+        self.arch = (
+            detect_gpu_arch()
+            if raw_arch.lower() in ("", "auto", "cuda")
+            else raw_arch
+        )
         ptxas = shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas"
         if not os.path.isfile(ptxas):
             raise FileNotFoundError("Could not find `ptxas` binary")
@@ -59,8 +65,9 @@ class PtxDirectBackendB:
         n_half = n_total // 2
         inv_cols = tuple(a_inv.cols)
 
+        ptx_version = "8.0" if self.arch.lower().startswith("sm_8") else "8.5"
         lines = [
-            ".version 8.5",
+            f".version {ptx_version}",
             f".target {self.arch}",
             ".address_size 64",
             "",

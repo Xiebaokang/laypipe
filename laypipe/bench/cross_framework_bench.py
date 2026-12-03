@@ -151,6 +151,10 @@ def _detect_cuda_mma_mode(cuda_source: str) -> str:
         return "wgmma_ss"
     if "mma_sync" in low or "mma.sync" in low:
         return "mma_sync"
+    if "gemm_rs" in low:
+        return "mma_rs"
+    if "gemm_ss" in low or "gemm_sr" in low:
+        return "mma_ss"
     return "simt"
 
 
@@ -359,7 +363,7 @@ if HAS_TRITON:
 def _make_gate() -> PtxasFirstGate:
     return PtxasFirstGate(
         policy=PtxasGatePolicy(
-            arch="sm_90a",
+            arch="auto",
             max_stack_bytes=1024,
             max_spill_bytes=1024,
             min_cta_per_sm=1,
