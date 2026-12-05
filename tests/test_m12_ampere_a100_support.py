@@ -396,6 +396,26 @@ def test_backend_tilelang_and_ptxas_gate_real_sm80_compilation() -> None:
     assert "mma_sync" in art_w4.cuda_source
     assert "sub2" in art_w4.cuda_source
 
+    # 2c. Default (auto) enable_gemm_duality=None on sm_80 uses native Ampere SR mma_sync (no duality)
+    #     and pipeline_stages=1 preserves num_stages=1 so 1-stage cp.async stays active!
+    art_w4_auto = backend.lower_from_joint_plan(
+        raw_w4,
+        ext_w4,
+        JointPlan(
+            "a100_w4a16_auto_sr_d1",
+            dummy,
+            {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")},
+            num_warps=4,
+            topology="single_wg",
+            pipeline_stages=1,
+        ),
+        enable_fast_subbyte_cast=True,
+        out_idx=None,
+    )
+    assert art_w4_auto.tir_after["gemm_duality_applied"] is False
+    assert art_w4_auto.tir_after["pipelined_loops"][0]["num_stages"] == 1
+    assert "cp_async" in art_w4_auto.cuda_source.lower()
+
     # 3. FusedMoE (autonomous RS -> SS scope relocation + 3-stage cp.async)
     raw_moe = build_fusedmoe_shared_gate_up_prim_func(
         1024, 1024, 1024, block_token=64, block_dhidden=64, block_dexpert=64,

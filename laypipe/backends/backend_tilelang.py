@@ -220,10 +220,12 @@ class TileLangBackendA:
             if enable_gemm_duality is not None
             else (not self.hw.supports_mma_sr)
         )
+        # Preserve num_stages=1 (enables 1-stage cp.async overlap on Ampere/Hopper without doubling
+        # SMEM); only strip num_stages (0) when explicitly requested via pipeline_stages <= 0.
         stages_override = (
             int(pipeline_num_stages)
             if pipeline_num_stages is not None
-            else (0 if plan.pipeline_stages <= 1 else int(plan.pipeline_stages))
+            else (0 if plan.pipeline_stages <= 0 else int(plan.pipeline_stages))
         )
         # Map JointPlan WS topology -> consumer thread extent & setmaxnreg quotas generically.
         # On architectures without Hopper Warp Specialization (e.g. Ampere A100 sm_80),

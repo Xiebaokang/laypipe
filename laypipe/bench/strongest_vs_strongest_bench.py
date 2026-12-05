@@ -921,15 +921,23 @@ def run_strongest_vs_strongest_suite(
                 wf_eid = ext_lp.buffer_to_edge_ids["Wf_s"][0]
             except Exception:
                 continue
-            duality_opts = (True,) if not hw.supports_mma_sr else (False, True)
-            for d_stg in (2, 3, 4):
-                for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
-                    for use_dual in duality_opts:
+            w4_lp_stages = (2, 3, 4) if not hw.supports_mma_sr else (1, 2, 3, 4)
+            w4_modes = (
+                [("DualRS", {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")}, True)]
+                if not hw.supports_mma_sr
+                else [
+                    ("SS+FastCast", {}, False),
+                    ("NativeSR", {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")}, False),
+                    ("DualRS", {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")}, True),
+                ]
+            )
+            for mode_lbl, carriers_w4, use_dual in w4_modes:
+                for d_stg in w4_lp_stages:
+                    for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
                         try:
-                            lbl = "DualRS" if use_dual else "NativeSR"
                             art = backend.lower_from_joint_plan(
                                 raw_lp, ext_lp,
-                                JointPlan(f"lp_w4_{bm}x{bn}x{bk}_d{d_stg}_{topo}_{lbl}", dummy, {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")}, num_warps=nw, topology=topo, pipeline_stages=d_stg),
+                                JointPlan(f"lp_w4_{mode_lbl}_{bm}x{bn}x{bk}_d{d_stg}_{topo}", dummy, carriers_w4, num_warps=nw, topology=topo, pipeline_stages=d_stg),
                                 enable_gemm_duality=use_dual, enable_fast_subbyte_cast=True,
                                 ws_producer_reg=pr_, ws_consumer_reg=cr_, out_idx=None,
                             )
@@ -940,7 +948,7 @@ def run_strongest_vs_strongest_suite(
                                 continue
                             ms = _quick_median_ms(lambda k=art.kernel, o=O: k(Aw, Wpw, Scw, o))
                             if ms < best_lp[0]:
-                                best_lp = (ms, CandidateWinner("LP_W4", f"{lbl} {bm}x{bn}x{bk} T{th} d={d_stg} {topo}", (lambda k=art.kernel, o=O: k(Aw, Wpw, Scw, o)), art.cuda_source, art.dyn_smem_bytes, nw, err))
+                                best_lp = (ms, CandidateWinner("LP_W4", f"{mode_lbl} {bm}x{bn}x{bk} T{th} d={d_stg} {topo}", (lambda k=art.kernel, o=O: k(Aw, Wpw, Scw, o)), art.cuda_source, art.dyn_smem_bytes, nw, err))
                         except Exception:
                             continue
 
@@ -1220,7 +1228,7 @@ def run_strongest_vs_strongest_suite(
         ref_g = Ag @ Bg
         flops = 2.0 * Mg * Ng * Kg
         gemm_grid = [
-            (64, 128, 64, 128), (128, 128, 32, 256), (128, 128, 64, 256), (128, 128, 128, 256),
+            (64, 128, 64, 128), (128, 128, 64, 128), (128, 128, 32, 256), (128, 128, 64, 256), (128, 128, 128, 256),
             (128, 256, 32, 256), (128, 256, 64, 256), (256, 128, 64, 256),
         ]
         best_def, best_ora, best_lp = (1e9, None), (1e9, None), (1e9, None)
