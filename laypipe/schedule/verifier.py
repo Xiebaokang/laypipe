@@ -26,6 +26,7 @@ class HopperHardwareSpec:
     # Architectural ISA capabilities (Hopper sm_90a defaults)
     supports_tma: bool = True
     supports_wgmma: bool = True
+    supports_mma_sr: bool = False  # Hopper WGMMA only supports SS/RS; Ampere mma.sync supports SS/RS/SR/RR
     supports_warp_specialization: bool = True
     supports_setmaxnreg: bool = True
     supports_fp8_tensorcore: bool = True
@@ -48,6 +49,7 @@ DEFAULT_AMPERE_SPEC = HopperHardwareSpec(
     smem_align_bytes=128,
     supports_tma=False,
     supports_wgmma=False,
+    supports_mma_sr=True,
     supports_warp_specialization=False,
     supports_setmaxnreg=False,
     supports_fp8_tensorcore=False,

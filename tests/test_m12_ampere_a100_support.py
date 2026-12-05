@@ -70,6 +70,8 @@ def test_ampere_hardware_spec_and_verifier_laws() -> None:
     assert amp.smem_2cta_cliff_bytes == 83_456
     assert amp.supports_tma is False
     assert amp.supports_wgmma is False
+    assert amp.supports_mma_sr is True
+    assert DEFAULT_HOPPER_SPEC.supports_mma_sr is False
     assert amp.supports_warp_specialization is False
     assert amp.supports_setmaxnreg is False
     assert amp.supports_fp8_tensorcore is False
@@ -354,6 +356,26 @@ def test_backend_tilelang_and_ptxas_gate_real_sm80_compilation() -> None:
     )
     ext_w4 = extract_tile_flow_from_prim_func(raw_w4)
     wf_eid = ext_w4.buffer_to_edge_ids["Wf_s"][0]
+    # 2a. W4A16 default on sm_80: native Ampere SR (no unnecessary GEMM Duality transpose!) + half2 SIMD
+    art_w4_sr = backend.lower_from_joint_plan(
+        raw_w4,
+        ext_w4,
+        JointPlan(
+            "a100_w4a16_native_sr_d3",
+            dummy,
+            {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")},
+            num_warps=4,
+            topology="single_wg",
+            pipeline_stages=3,
+        ),
+        enable_fast_subbyte_cast=True,
+        out_idx=None,
+    )
+    assert art_w4_sr.tir_after["gemm_duality_applied"] is False
+    assert art_w4_sr.tir_after["fast_subbyte_casts"] > 0
+    assert "mma_sync" in art_w4_sr.cuda_source
+
+    # 2b. W4A16 explicit Duality-RS on sm_80 (still supported when requested!)
     art_w4 = backend.lower_from_joint_plan(
         raw_w4,
         ext_w4,
@@ -430,6 +452,7 @@ def test_backend_tilelang_and_ptxas_gate_real_sm80_compilation() -> None:
     items = []
     for name, art, nw in [
         ("a100_gemm_d3", art_gemm, 4),
+        ("a100_w4a16_native_sr_d3", art_w4_sr, 4),
         ("a100_w4a16_dual_rs_d3", art_w4, 4),
         ("a100_moe_rs_to_ss_d3", art_moe, 4),
         ("a100_fa_fp16_d2", art_fa, 4),

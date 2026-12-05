@@ -921,25 +921,28 @@ def run_strongest_vs_strongest_suite(
                 wf_eid = ext_lp.buffer_to_edge_ids["Wf_s"][0]
             except Exception:
                 continue
+            duality_opts = (True,) if not hw.supports_mma_sr else (False, True)
             for d_stg in (2, 3, 4):
                 for topo, nw, pr_, cr_ in _lp_topos(th, include_single=True):
-                    try:
-                        art = backend.lower_from_joint_plan(
-                            raw_lp, ext_lp,
-                            JointPlan(f"lp_w4_{bm}x{bn}x{bk}_d{d_stg}_{topo}", dummy, {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")}, num_warps=nw, topology=topo, pipeline_stages=d_stg),
-                            enable_gemm_duality=True, enable_fast_subbyte_cast=True,
-                            ws_producer_reg=pr_, ws_consumer_reg=cr_, out_idx=None,
-                        )
-                        O = torch.empty_like(ref_w)
-                        art.kernel(Aw, Wpw, Scw, O); torch.cuda.synchronize()
-                        err = float((O - ref_w).abs().max().item())
-                        if err > 0.05:
+                    for use_dual in duality_opts:
+                        try:
+                            lbl = "DualRS" if use_dual else "NativeSR"
+                            art = backend.lower_from_joint_plan(
+                                raw_lp, ext_lp,
+                                JointPlan(f"lp_w4_{bm}x{bn}x{bk}_d{d_stg}_{topo}_{lbl}", dummy, {wf_eid: CarrierSpec(wf_eid, "RegDirect", "none", 1, "local.fragment", "none")}, num_warps=nw, topology=topo, pipeline_stages=d_stg),
+                                enable_gemm_duality=use_dual, enable_fast_subbyte_cast=True,
+                                ws_producer_reg=pr_, ws_consumer_reg=cr_, out_idx=None,
+                            )
+                            O = torch.empty_like(ref_w)
+                            art.kernel(Aw, Wpw, Scw, O); torch.cuda.synchronize()
+                            err = float((O - ref_w).abs().max().item())
+                            if err > 0.05:
+                                continue
+                            ms = _quick_median_ms(lambda k=art.kernel, o=O: k(Aw, Wpw, Scw, o))
+                            if ms < best_lp[0]:
+                                best_lp = (ms, CandidateWinner("LP_W4", f"{lbl} {bm}x{bn}x{bk} T{th} d={d_stg} {topo}", (lambda k=art.kernel, o=O: k(Aw, Wpw, Scw, o)), art.cuda_source, art.dyn_smem_bytes, nw, err))
+                        except Exception:
                             continue
-                        ms = _quick_median_ms(lambda k=art.kernel, o=O: k(Aw, Wpw, Scw, o))
-                        if ms < best_lp[0]:
-                            best_lp = (ms, CandidateWinner("LP_W4", f"DualRS {bm}x{bn}x{bk} T{th} d={d_stg} {topo}", (lambda k=art.kernel, o=O: k(Aw, Wpw, Scw, o)), art.cuda_source, art.dyn_smem_bytes, nw, err))
-                    except Exception:
-                        continue
 
         best_tri = (1e9, None)
         if HAS_TRITON:

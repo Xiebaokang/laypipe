@@ -220,6 +220,10 @@ python -m pytest tests/test_m12_ampere_a100_support.py -v
 # 2. 在 A100 上运行架构无关核心测试（代数 / BPP / 灰盒 BO）
 python -m pytest tests/test_m0_algebra.py tests/test_m1_bpp_and_repack.py -v
 
-# 3. 在 A100 上实测 9 个 FP16/BF16/W4A16 算子的「最强 vs 最强」对比（自动跳过 FP8 与 WS）
+# 3. 在 A100 上运行全 (Tile, Warps) 网格 Order A* vs Order B* vs Joint* 双向牵制摸底实验
+#    自动保存日志至 logs/a100_full_grid_probe.log 与 logs/a100_full_grid_probe_results.json
+python -m laypipe.bench.a100_full_grid_probe --log-dir logs
+
+# 4. 在 A100 上实测 9 个 FP16/BF16/W4A16 算子的「最强 vs 最强」对比（自动跳过 FP8 与 WS）
 python laypipe/bench/strongest_vs_strongest_bench.py --out a100_strongest.json
 ```

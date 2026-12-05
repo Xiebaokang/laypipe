@@ -23,6 +23,7 @@ __pycache__/
 .ruff_cache/
 
 # Local logs, temp dumps, IDE & OS files
+logs/
 *.log
 *.tmp
 tmp/

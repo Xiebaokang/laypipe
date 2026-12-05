@@ -204,7 +204,7 @@ class TileLangBackendA:
         buffer_swizzle_b: Optional[dict] = None,
         buffer_scope_overrides: Optional[dict] = None,
         pipeline_num_stages: Optional[int] = None,
-        enable_gemm_duality: bool = True,
+        enable_gemm_duality: Optional[bool] = None,
         enable_fast_subbyte_cast: bool = True,
         ws_producer_reg: Optional[int] = None,
         ws_consumer_reg: Optional[int] = None,
@@ -212,6 +212,14 @@ class TileLangBackendA:
         extra_pass_configs: Optional[dict] = None,
     ) -> LoweredTileLangArtifact:
         """Deterministically transform a PrimFunc via C++ pass and compile via upstream TileLang."""
+        # On Hopper (WGMMA), operand B cannot reside in registers (SR illegal), so Algebraic
+        # GEMM Duality defaults to True. On Ampere (mma.sync, supports_mma_sr=True), native SR
+        # works without transposing C, so Duality defaults to False unless explicitly requested.
+        resolved_duality = (
+            bool(enable_gemm_duality)
+            if enable_gemm_duality is not None
+            else (not self.hw.supports_mma_sr)
+        )
         stages_override = (
             int(pipeline_num_stages)
             if pipeline_num_stages is not None
@@ -253,7 +261,7 @@ class TileLangBackendA:
             buffer_scope_overrides=buffer_scope_overrides,
             pipeline_num_stages=stages_override,
             lock_linear_if_zero=False,
-            enable_gemm_duality=enable_gemm_duality,
+            enable_gemm_duality=resolved_duality,
             enable_fast_subbyte_cast=enable_fast_subbyte_cast,
             target_consumer_threads=target_consumer_threads,
             ws_producer_reg=prod_reg,
@@ -306,7 +314,7 @@ class TileLangBackendA:
         extracted_flow: Any,
         plan: JointPlan,
         *,
-        enable_gemm_duality: bool = True,
+        enable_gemm_duality: Optional[bool] = None,
         enable_fast_subbyte_cast: bool = True,
         ws_producer_reg: Optional[int] = None,
         ws_consumer_reg: Optional[int] = None,
