@@ -16,6 +16,7 @@ from laypipe.tuner.graybox_bo import (
     TuningResult,
     expected_improvement_min,
     select_stratified_coverage_seeds,
+    select_ternary_stratified_seeds,
 )
 from laypipe.tuner.interval_mcm import (
     AMPERE_SIX_HARDWARE_REGIMES,
@@ -25,6 +26,8 @@ from laypipe.tuner.interval_mcm import (
     SIX_HARDWARE_REGIMES,
     ScoredCandidate,
     compute_max_cycle_ratio_cpp,
+    compute_mio_and_short_sb_cost,
+    compute_wave_quantization_factor,
     evaluate_plan_regimes,
     get_hardware_regimes,
 )
@@ -40,8 +43,10 @@ from laypipe.tuner.ptxas_gate import (
     PtxasResourceLedger,
     compute_actual_cta_per_sm,
     detect_dyn_smem_from_source,
+    inspect_triton_compiled_ledger,
     parse_cuobjdump_resource_usage,
     parse_ptxas_verbose,
+    parse_sass_or_ptx_async_counts,
 )
 
 __all__ = [
@@ -70,12 +75,17 @@ __all__ = [
     "ValidityClassifier",
     "compute_actual_cta_per_sm",
     "compute_max_cycle_ratio_cpp",
+    "compute_mio_and_short_sb_cost",
+    "compute_wave_quantization_factor",
     "detect_dyn_smem_from_source",
     "evaluate_plan_regimes",
     "expected_improvement_min",
     "extract_joint_features",
     "get_hardware_regimes",
+    "inspect_triton_compiled_ledger",
     "parse_cuobjdump_resource_usage",
     "parse_ptxas_verbose",
+    "parse_sass_or_ptx_async_counts",
     "select_stratified_coverage_seeds",
+    "select_ternary_stratified_seeds",
 ]

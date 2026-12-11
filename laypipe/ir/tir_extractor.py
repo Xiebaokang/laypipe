@@ -9,7 +9,7 @@ from typing import Any, Mapping
 import tvm_ffi
 
 from laypipe._ffi import load_tilelang_plugin
-from laypipe.algebra import F2Matrix, HybridAddressMap, LinearLayout
+from laypipe.algebra import ExtendedLinearLayout, F2Matrix, HybridAddressMap, LinearLayout
 from laypipe.ir.flow_graph import FlowEdge, FlowNode, TensorBoundaryAttr, TileFlowGraph
 
 
@@ -42,6 +42,31 @@ def _make_2d_layout(transposed: bool = False) -> LinearLayout:
     )
 
 
+def _make_2d_ell(
+    tile_shape: tuple[int, ...],
+    *,
+    num_warps: int = 4,
+    elem_bits: int = 16,
+    transposed: bool = False,
+    hbm_map: HybridAddressMap | None = None,
+) -> ExtendedLinearLayout:
+    """Construct Stage-0 unified ELL carrying real tile dimensions, warps, and bit packing."""
+    if len(tile_shape) >= 2:
+        t2d = (int(tile_shape[-2]), int(tile_shape[-1]))
+    elif len(tile_shape) == 1:
+        t2d = (1, int(tile_shape[0]))
+    else:
+        t2d = (16, 16)
+    return ExtendedLinearLayout.from_tile_2d(
+        t2d,
+        num_warps=max(1, num_warps),
+        elem_bits=max(1, elem_bits),
+        transposed=transposed,
+        domain="reg",
+        hbm_map=hbm_map,
+    )
+
+
 def _hbm_map_from_buf_info(binfo: dict[str, Any]) -> HybridAddressMap:
     strides = [int(s) for s in binfo.get("strides", []) if int(s) > 0]
     elem_bits = int(binfo.get("elem_bits", 16))
@@ -62,6 +87,7 @@ def extract_tile_flow_from_prim_func(
     *,
     mutability_hints: Mapping[str, str] | None = None,
     reuse_hints: Mapping[str, int] | None = None,
+    hw: Any = None,
 ) -> ExtractedTileFlow:
     """Automatically lift ANY TileLang PrimFunc into LayPipe's symmetric TileFlowGraph.
 
@@ -122,6 +148,13 @@ def extract_tile_flow_from_prim_func(
         )
         op_id = next_op_id
         next_op_id += 1
+        ell_load = _make_2d_ell(
+            tile_shape,
+            num_warps=num_warps,
+            elem_bits=int(binfo.get("elem_bits", 16)),
+            transposed=False,
+            hbm_map=battr.hbm_map,
+        )
         fg.add_node(
             FlowNode(
                 op_id=op_id,
@@ -131,6 +164,8 @@ def extract_tile_flow_from_prim_func(
                 loop_depth=max(1, loop_depth) if in_loop else 0,
                 anchor_layout=_make_2d_layout(transposed=False),
                 boundary_attr=battr,
+                ell=ell_load,
+                orbit_freedoms=("warp_perm", "reg_rename"),
             )
         )
         return op_id
@@ -172,11 +207,12 @@ def extract_tile_flow_from_prim_func(
                 elem_bits=int(out_info.get("elem_bits", 16)),
             )
 
-        # Allow LDSM.T automatically on 16-bit BF16/FP16 Hopper transposed reads (hardware fact!)
+        # Allow LDSM.T automatically on 16-bit BF16/FP16 transposed reads when target supports LDSM.T
         first_in_bits = int(
             buffers.get(str(inputs[0]["buffer"]), {}).get("elem_bits", 16)
         ) if inputs else 16
-        allow_ldsm_t = any_transposed and (first_in_bits == 16)
+        supports_ldsm_t = bool(getattr(hw, "supports_ldsm_trans", True)) if hw is not None else True
+        allow_ldsm_t = any_transposed and (first_in_bits == 16) and supports_ldsm_t
 
         # Mark ONLY the specific transposed input producer's layout as transposed relative
         # to this consumer's canonical (i, j) tile layout (so aligned sibling inputs have 0 conflict!).
@@ -184,6 +220,9 @@ def extract_tile_flow_from_prim_func(
             if tb in buf_producer:
                 prod_id, _ = buf_producer[tb]
                 pnode = fg.nodes[prod_id]
+                p_ell = pnode.ell.with_transpose() if pnode.ell is not None else _make_2d_ell(
+                    (16, 16), num_warps=num_warps, elem_bits=first_in_bits, transposed=True
+                )
                 fg.nodes[prod_id] = FlowNode(
                     op_id=pnode.op_id,
                     name=pnode.name,
@@ -198,8 +237,18 @@ def extract_tile_flow_from_prim_func(
                     s2r_layout=pnode.s2r_layout,
                     ldmatrix_layout=pnode.ldmatrix_layout,
                     permuted_store_layout=pnode.permuted_store_layout,
+                    ell=p_ell,
+                    orbit_freedoms=pnode.orbit_freedoms,
                 )
 
+        out_shape = tuple(int(d) for d in out_info.get("shape", []) if int(d) > 0)
+        node_ell = _make_2d_ell(
+            out_shape,
+            num_warps=num_warps,
+            elem_bits=int(out_info.get("elem_bits", 16)),
+            transposed=False,
+            hbm_map=battr_node.hbm_map if battr_node is not None else None,
+        )
         op_id = next_op_id
         next_op_id += 1
         fg.add_node(
@@ -212,6 +261,8 @@ def extract_tile_flow_from_prim_func(
                 anchor_layout=_make_2d_layout(transposed=False),
                 boundary_attr=battr_node,
                 allow_ldsm_trans=allow_ldsm_t,
+                contraction_dim="k" if kind in ("wgmma", "mma") else None,
+                ell=node_ell,
             )
         )
 
@@ -270,6 +321,7 @@ def extract_tile_flow_from_prim_func(
                     elem_bits=int(binfo.get("elem_bits", 16)),
                     relocatable=is_reloc,
                     in_loop=edge_in_loop,
+                    is_transposed=is_trans,
                 )
             )
             edge_buffer_names[eid] = bname
@@ -291,6 +343,9 @@ def extract_tile_flow_from_prim_func(
             and buffers.get(bname, {}).get("scope", "").startswith("shared")
         )
     )
+
+    # Stage 0: Apply hardware-aware Default Memory Domain Initialization
+    fg.initialize_default_domains(hw=hw)
 
     return ExtractedTileFlow(
         graph=fg,

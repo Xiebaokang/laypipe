@@ -9,10 +9,12 @@ from typing import Sequence
 import numpy as np
 
 from laypipe.ir import JointPlan, TileFlowGraph
-from laypipe.schedule import VerificationReport
+from laypipe.schedule import GpuHardwareSpec, VerificationReport
 from laypipe.tuner.interval_mcm import (
     HardwareRegime,
     SIX_HARDWARE_REGIMES,
+    compute_mio_and_short_sb_cost,
+    compute_wave_quantization_factor,
     evaluate_plan_regimes,
 )
 from laypipe.tuner.ptxas_gate import PtxasResourceLedger
@@ -22,6 +24,9 @@ STOP_POINTS: tuple[str, ...] = (
     "stop1a_s2r",
     "stop1b_g2r",
     "stop1c_g2s",
+    "stop1c_filtration_shfl",
+    "stop1c_prestore_shfl",
+    "stop1d_carrier_duality",
     "stop2_prepack_hbm",
     "paired_onchip",
     "fanout_decouple",
@@ -74,12 +79,17 @@ FEATURE_NAMES: tuple[str, ...] = (
     "log_mcm_hbm_congested",
     "tma_sensitivity",
     "valu_sensitivity",
-    # 7. Post-WS schedule & tile-shape co-search descriptors (5)
+    # 7. Post-WS schedule, tile-shape, MIO/SHFL, async_cp, & Wave Quantization descriptors (10)
     "post_ws_async_wg",
     "post_ws_pingpong",
     "tile_bm_log2",
     "tile_bn_log2",
     "tile_area_log2",
+    "total_shfl_rounds",
+    "mio_load_log1p",
+    "async_cp_count_log1p",
+    "wave_waste_log",
+    "reg_near_cliff_flag",
 )
 
 
@@ -96,6 +106,12 @@ class FeatureExtractionResult:
     actual_spill_bytes: int
     downgrade_cost_cyc: float
     repack_amortized_ratio: float
+    spill_or_risk_flag: float = 0.0
+    wave_waste: float = 1.0
+    mio_load_cyc: float = 0.0
+    total_shfl_rounds: int = 0
+    async_cp_count: int = 0
+    has_real_async_feedback: bool = False
 
 
 def extract_joint_features(
@@ -105,6 +121,9 @@ def extract_joint_features(
     ledger: PtxasResourceLedger | None = None,
     regime_cycles: tuple[float, ...] | None = None,
     regimes: Sequence[HardwareRegime] | None = None,
+    *,
+    problem_shape: tuple[int, ...] | None = None,
+    hw: GpuHardwareSpec | None = None,
 ) -> FeatureExtractionResult:
     """Extract the full symmetric joint feature vector phi(x) for Gray-Box BO."""
     active_regimes = tuple(regimes) if regimes is not None else SIX_HARDWARE_REGIMES
@@ -112,7 +131,9 @@ def extract_joint_features(
         if len(plan.predicted_regime_cycles) == len(active_regimes):
             regime_cycles = plan.predicted_regime_cycles
         else:
-            regime_cycles, _ = evaluate_plan_regimes(fg, plan, report, active_regimes)
+            regime_cycles, _ = evaluate_plan_regimes(
+                fg, plan, report, active_regimes, problem_shape=problem_shape, hw=hw
+            )
 
     carriers = list(plan.carriers.values())
     n_edges = max(1, len(carriers))
@@ -230,6 +251,16 @@ def extract_joint_features(
     tile_bn_log2 = math.log2(t_bn) / 8.0 if t_bn > 0 else 0.0
     tile_area_log2 = math.log2(t_bm * t_bn) / 16.0 if (t_bm > 0 and t_bn > 0) else 0.0
 
+    total_shfl_rounds = sum(int(cs.shfl_rounds) for cs in carriers)
+    t_mio, _ = compute_mio_and_short_sb_cost(fg, plan, report, active_regimes[0])
+    num_sms = hw.num_sms if hw is not None else 114
+    wave_waste, _ = compute_wave_quantization_factor(
+        plan.tile_shape, problem_shape, actual_cta, num_sms=num_sms
+    )
+    has_real_async = bool(ledger is not None and ledger.compile_ok)
+    async_cp_cnt = int(ledger.async_cp_count) if has_real_async else int(async_ring_cnt)
+    reg_near_flag = 1.0 if report.reg_near_cliff else 0.0
+
     vec = np.array(
         [
             *stop_fracs,
@@ -269,6 +300,11 @@ def extract_joint_features(
             tile_bm_log2,
             tile_bn_log2,
             tile_area_log2,
+            float(total_shfl_rounds),
+            math.log1p(max(0.0, t_mio)),
+            math.log1p(max(0, async_cp_cnt)),
+            math.log(max(1.0, wave_waste)),
+            reg_near_flag,
         ],
         dtype=np.float64,
     )
@@ -283,6 +319,12 @@ def extract_joint_features(
         actual_spill_bytes=actual_spill,
         downgrade_cost_cyc=total_downgrade,
         repack_amortized_ratio=repack_ratio,
+        spill_or_risk_flag=spill_flag,
+        wave_waste=wave_waste,
+        mio_load_cyc=t_mio,
+        total_shfl_rounds=total_shfl_rounds,
+        async_cp_count=async_cp_cnt,
+        has_real_async_feedback=has_real_async,
     )
 
 

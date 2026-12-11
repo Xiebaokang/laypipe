@@ -180,6 +180,79 @@ def build_subbyte_linear_prim_func(
     return subbyte_linear_ss
 
 
+def build_fp4_marlin_linear_prim_func(
+    *,
+    M: int,
+    N: int,
+    K: int,
+    group_size: int = 32,
+    block_M: int = 64,
+    block_N: int = 64,
+    block_K: int = 64,
+    threads: int = 128,
+    num_stages: int = 2,
+) -> tvm.tirx.PrimFunc:
+    """IEEE-754 FP4 (E2M1) Marlin-style Quantized Linear: C = A @ dequant_fp4(Wp, Sc).T.
+
+    Uses zero-branch 2-instruction IEEE-754 E2M1 -> FP16 bit-decoding (exact on all 16 nibbles
+    +/-{0, 0.5, 1, 1.5, 2, 3, 4, 6}):
+      raw_u16 = ((nib & 8) << 12) | ((nib & 7) << 9)
+      w_f16   = reinterpret_fp16(raw_u16) * fp16(16384.0) * Sc[n, k // group_size]
+
+    Written in canonical SS form (`Wf_s` in shared.dyn). On Hopper (sm_90a), when LayPipe
+    relocates `Wf_s` -> `local.fragment`, C++ `ApplyFullJointPlanPass` applies Algebraic GEMM
+    Duality (`(AB)^T = B^T A^T`) to lower `HBM(4b) -> SMEM(4b) -> Reg(FP4 decode) -> WGMMA-RS`
+    with ZERO dequantized FP16 weight SMEM! On Ampere A100 (sm_80), `mma.sync` is natively
+    Reg x Reg -> Reg, so relocating `Wf_s` -> `local.fragment` lowers directly to
+    `ldmatrix(A_s) + mma.sync(RR)` without transposing C.
+    """
+    if K % 2 != 0 or block_K % 2 != 0:
+        raise ValueError(f"K ({K}) and block_K ({block_K}) must be even for 4-bit FP4 packing")
+    if K % group_size != 0 or block_K % group_size != 0:
+        raise ValueError(f"K ({K}) and block_K ({block_K}) must be multiples of group_size ({group_size})")
+    k_packed = K // 2
+    bk_packed = block_K // 2
+    num_groups = K // group_size
+    bg_k = block_K // group_size
+    num_k_tiles = K // block_K
+
+    @T.prim_func
+    def fp4_marlin_linear(
+        A: T.Tensor((M, K), "float16"),
+        Wp: T.Tensor((N, k_packed), "uint8"),
+        Sc: T.Tensor((N, num_groups), "float16"),
+        C: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(
+            T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads
+        ) as (bx, by):
+            A_s = T.alloc_shared((block_M, block_K), "float16")
+            Wp_s = T.alloc_shared((block_N, bk_packed), "uint8")
+            Sc_s = T.alloc_shared((block_N, bg_k), "float16")
+            Wf_s = T.alloc_shared((block_N, block_K), "float16")
+            C_loc = T.alloc_fragment((block_M, block_N), "float32")
+            T.clear(C_loc)
+
+            for ko in T.Pipelined(num_k_tiles, num_stages=num_stages):
+                T.copy(A[by * block_M, ko * block_K], A_s)
+                T.copy(Wp[bx * block_N, ko * bk_packed], Wp_s)
+                T.copy(Sc[bx * block_N, ko * bg_k], Sc_s)
+
+                for i, j in T.Parallel(block_N, block_K):
+                    packed = T.cast(Wp_s[i, j // 2], "uint16")
+                    nib = (packed >> T.cast((j % 2) * 4, "uint16")) & T.uint16(0xF)
+                    sign_bits = (nib & T.uint16(0x8)) << T.uint16(12)
+                    exp_mant = (nib & T.uint16(0x7)) << T.uint16(9)
+                    raw_f16 = T.reinterpret(sign_bits | exp_mant, "float16")
+                    Wf_s[i, j] = raw_f16 * T.float16(16384.0) * Sc_s[i, j // group_size]
+
+                T.gemm(A_s, Wf_s, C_loc, transpose_B=True)
+
+            T.copy(C_loc, C[by * block_M, bx * block_N])
+
+    return fp4_marlin_linear
+
+
 def build_w8a16_group32_prim_func(
     *,
     M: int,

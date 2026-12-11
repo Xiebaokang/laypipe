@@ -76,6 +76,8 @@ class PtxasResourceLedger:
     compile_ms: float
     raw_ptxas_log: str = ""
     cuobjdump_summary: str = ""
+    async_cp_count: int = 0
+    shfl_inst_count: int = 0
 
 
 _RE_ENTRY = re.compile(r"Compiling entry function '([^']+)'")
@@ -92,6 +94,88 @@ _RE_CUOBJ_FUNC = re.compile(r"Function\s+([^\s:]+):")
 _RE_CUOBJ_REG = re.compile(r"REG:(\d+)")
 _RE_CUOBJ_STACK = re.compile(r"STACK:(\d+)")
 _RE_CUOBJ_SHARED = re.compile(r"SHARED:(\d+)")
+_RE_ASYNC_INST = re.compile(r"\b(?:LDGSTS|UTMALDG|cp\.async(?:\.bulk)?)\b")
+_RE_SHFL_INST = re.compile(r"\b(?:SHFL(?:\.[A-Z]+)?|shfl\.sync\.[a-z]+)\b")
+
+
+def parse_sass_or_ptx_async_counts(text: str) -> tuple[int, int]:
+    """Count real hardware async copy (LDGSTS / UTMALDG / cp.async) & SHFL instructions."""
+    if not text:
+        return 0, 0
+    return len(_RE_ASYNC_INST.findall(text)), len(_RE_SHFL_INST.findall(text))
+
+
+def inspect_triton_compiled_ledger(
+    compiled_kernel: object,
+    *,
+    plan_id: str = "triton_plan",
+    num_warps: int = 4,
+    hw: HopperHardwareSpec = DEFAULT_HOPPER_SPEC,
+) -> PtxasResourceLedger:
+    """Extract real (regs, spills, smem, actual_cta_per_sm, async_cp, shfl) from a compiled Triton kernel."""
+    # Triton 3.x lazily populates n_regs / n_spills when CUDA driver handles are initialized
+    init_fn = getattr(compiled_kernel, "_init_handles", None)
+    if callable(init_fn):
+        try:
+            init_fn()
+        except Exception:
+            pass
+
+    meta = getattr(compiled_kernel, "metadata", None)
+    regs = int(getattr(compiled_kernel, "n_regs", 0) or 0)
+    spills = int(getattr(compiled_kernel, "n_spills", 0) or 0)
+    smem = int(getattr(meta, "shared", 0) or 0) if meta is not None else 0
+    asm = getattr(compiled_kernel, "asm", {}) or {}
+    ptx = str(asm.get("ptx", "") or "")
+    async_cnt, shfl_cnt = parse_sass_or_ptx_async_counts(ptx)
+
+    # Fallback: if driver handle wasn't loaded (e.g. offline/no-context), inspect cubin via cuobjdump
+    if regs == 0 and isinstance(asm.get("cubin"), (bytes, bytearray)):
+        cuobj = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+        if os.path.isfile(cuobj):
+            with tempfile.TemporaryDirectory(prefix="laypipe_triton_cubin_") as td:
+                cpath = os.path.join(td, "k.cubin")
+                with open(cpath, "wb") as f:
+                    f.write(asm["cubin"])
+                cp = subprocess.run(
+                    [cuobj, "--dump-resource-usage", cpath],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if cp.returncode == 0 and cp.stdout:
+                    cparsed = parse_cuobjdump_resource_usage(cp.stdout)
+                    regs = max(regs, int(cparsed["regs_per_thread"]))
+
+    actual_cta, regs_aligned = compute_actual_cta_per_sm(regs, smem, num_warps, hw=hw)
+    passed = actual_cta >= 1 and spills == 0
+    reason = ""
+    if actual_cta < 1:
+        reason = f"ActualCTA/SM=0 (REG={regs}, SMEM={smem}B)"
+    elif spills > 0:
+        reason = f"SPILL={spills}"
+    return PtxasResourceLedger(
+        plan_id=plan_id,
+        compile_ok=True,
+        kernel_name=str(getattr(compiled_kernel, "name", plan_id)),
+        regs_per_thread=regs,
+        regs_aligned=regs_aligned,
+        stack_frame_bytes=0,
+        spill_stores_bytes=spills,
+        spill_loads_bytes=spills,
+        static_smem_bytes=0,
+        dyn_smem_bytes=smem,
+        total_smem_bytes=smem,
+        cmem_bytes=0,
+        actual_cta_per_sm=actual_cta,
+        passed_gate=passed,
+        reject_reason=reason,
+        compile_ms=0.0,
+        async_cp_count=async_cnt,
+        shfl_inst_count=shfl_cnt,
+    )
 
 
 def parse_ptxas_verbose(log: str) -> dict[str, int | str]:
@@ -306,6 +390,8 @@ class PtxasFirstGate:
             compile_ms=compile_ms,
             raw_ptxas_log=raw_ptxas_log,
             cuobjdump_summary=cuobjdump_summary,
+            async_cp_count=int(raw_ledger.get("async_cp_count", 0)),
+            shfl_inst_count=int(raw_ledger.get("shfl_inst_count", 0)),
         )
 
     def evaluate_one(self, item: PtxasCompileItem) -> PtxasResourceLedger:
@@ -324,6 +410,8 @@ class PtxasFirstGate:
                     "spill_loads_bytes": cached.spill_loads_bytes,
                     "static_smem_bytes": cached.static_smem_bytes,
                     "cmem_bytes": cached.cmem_bytes,
+                    "async_cp_count": cached.async_cp_count,
+                    "shfl_inst_count": cached.shfl_inst_count,
                 },
                 compile_ms=0.0,
                 raw_ptxas_log=cached.raw_ptxas_log,
@@ -431,6 +519,24 @@ class PtxasFirstGate:
                     )
                     if not parsed["kernel_name"] and cparsed["kernel_name"]:
                         parsed["kernel_name"] = cparsed["kernel_name"]
+
+                # Extract real hardware async_cp (LDGSTS/UTMALDG) & SHFL instruction counts from SASS
+                sproc = subprocess.run(
+                    [self._cuobjdump_bin, "--dump-sass", cubin_path],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                if sproc.returncode == 0 and sproc.stdout:
+                    ac_cnt, sh_cnt = parse_sass_or_ptx_async_counts(sproc.stdout)
+                    parsed["async_cp_count"] = ac_cnt
+                    parsed["shfl_inst_count"] = sh_cnt
+            if "async_cp_count" not in parsed:
+                ac_cnt, sh_cnt = parse_sass_or_ptx_async_counts(item.cuda_source)
+                parsed["async_cp_count"] = ac_cnt
+                parsed["shfl_inst_count"] = sh_cnt
 
             elapsed = (time.perf_counter() - t0) * 1000.0
             ledger = self._apply_policy(

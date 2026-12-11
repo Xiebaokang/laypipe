@@ -123,7 +123,7 @@ def _default_edge_carrier(
     """Construct a physically-grounded default CarrierSpec for a non-conflict edge."""
     src_node = fg.nodes[edge.src_op]
     dst_node = fg.nodes[edge.dst_op]
-    if src_node.op_kind == "load" and edge.in_loop and dst_node.op_kind in ("wgmma", "mma", "elem", "reduce", "lop3_dequant"):
+    if src_node.op_kind == "load" and edge.in_loop and dst_node.op_kind in ("wgmma", "mma", "elem", "reduce", "lop3_dequant", "fp4_dequant"):
         # Check G2S async capability when HBM map is available
         can_async = True
         g2s_rep = None
@@ -210,7 +210,9 @@ class SymmetricScheduleConstructor:
     ) -> None:
         self.hw = hw
         self.verifier = UnifiedVerifier(hw)
-        self.propagator = propagator or BoundedPermPropagator(supports_tma=hw.supports_tma)
+        self.propagator = propagator or BoundedPermPropagator(
+            supports_tma=hw.supports_tma, hw=hw
+        )
 
     def construct(
         self,
@@ -446,6 +448,12 @@ class SymmetricScheduleConstructor:
                         repack_hbm_map=base_cs.repack_hbm_map,
                         common_swizzle=base_cs.common_swizzle,
                         store_vec_bytes=base_cs.store_vec_bytes,
+                        shfl_rounds=base_cs.shfl_rounds,
+                        shfl_bfly_masks=base_cs.shfl_bfly_masks,
+                        filtration_m_mid=base_cs.filtration_m_mid,
+                        filtration_p_prop=base_cs.filtration_p_prop,
+                        uses_ldsm_trans=base_cs.uses_ldsm_trans,
+                        materialized_copy_mode=base_cs.materialized_copy_mode,
                     )
                 else:
                     # DirectReg / PrepackHBM(G2R) / ScratchSMEM stays single-slot

@@ -15,12 +15,16 @@ CarrierKind = Literal[
     "ScratchSMEM",
     "PrepackHBM",
     "DecoupledFanOut",
+    "FiltrationSHFL",
 ]
 StopPointKind = Literal[
     "stop0_cvt",
     "stop1a_s2r",
     "stop1b_g2r",
     "stop1c_g2s",
+    "stop1c_filtration_shfl",
+    "stop1c_prestore_shfl",
+    "stop1d_carrier_duality",
     "stop2_prepack_hbm",
     "paired_onchip",
     "fanout_decouple",
@@ -55,6 +59,13 @@ class CarrierSpec:
     repack_hbm_map: HybridAddressMap | None = None
     common_swizzle: tuple[int, int, int] = (0, 0, 0)
     store_vec_bytes: int | None = None
+    # Stage 2 Stop 1c (Filtration Factorization) & Copy Materialization metadata
+    shfl_rounds: int = 0
+    shfl_bfly_masks: tuple[tuple[int, int, int], ...] = ()
+    filtration_m_mid: F2Matrix | None = None
+    filtration_p_prop: F2Matrix | None = None
+    uses_ldsm_trans: bool = False
+    materialized_copy_mode: str = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +133,14 @@ class JointPlan:
                     "sync": cs.sync_protocol,
                     "swz": list(cs.common_swizzle),
                     "repack_a": list(cs.repack_matrix_a.cols) if cs.repack_matrix_a else None,
+                    **(
+                        {
+                            "shfl_r": cs.shfl_rounds,
+                            "shfl_m": [list(x) for x in cs.shfl_bfly_masks],
+                        }
+                        if cs.shfl_rounds > 0
+                        else {}
+                    ),
                 }
                 for eid, cs in sorted(self.carriers.items())
             ],

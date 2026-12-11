@@ -12,12 +12,13 @@ algebraic initialization:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from laypipe.algebra import F2Matrix, HybridAddressMap, LinearLayout
+from laypipe.bpp.orbit import OrbitIntersectionResult, OrbitIntersectionSolver, orbit_from_node
 from laypipe.ir import FlowEdge, FlowNode, TileFlowGraph
 
-LOSSLESS_OPS = frozenset({"elem", "cast", "reshape", "broadcast"})
+LOSSLESS_OPS = frozenset({"elem", "cast", "reshape", "broadcast", "view", "lop3_dequant", "fp4_dequant"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +50,8 @@ class InitResult:
     node_backward_layouts: dict[int, LinearLayout]
     conflicts: tuple[ConflictEdge, ...]
     fanout_conflicts: tuple[FanOutConflict, ...]
+    orbit_resolutions: dict[int, OrbitIntersectionResult] = field(default_factory=dict)
+    eliminated_fake_conflicts: tuple[int, ...] = ()
 
 
 def synthesize_widest_load_layout(
@@ -108,6 +111,9 @@ class AnchorFirstInitializer:
         fg: TileFlowGraph,
         lane_bits: int = 5,
         warp_bits: int = 3,
+        *,
+        enable_orbit_intersection: bool = True,
+        suppress_paired_contraction: bool = False,
     ) -> InitResult:
         topo = fg.topological_order()
         fwd: dict[int, LinearLayout] = {}
@@ -129,8 +135,8 @@ class AnchorFirstInitializer:
                     )
             if node.op_kind != "load" and node.anchor_layout is not None:
                 bwd[op_id] = node.anchor_layout
-                if node.op_kind in ("wgmma", "mma"):
-                    # MMA/WGMMA output also acts as a forward layout anchor for downstream consumers!
+                if node.op_kind in ("wgmma", "mma", "lop3_dequant", "fp4_dequant"):
+                    # MMA/WGMMA and sub-byte dequant anchors also produce a forward layout for downstream consumers!
                     fwd[op_id] = node.anchor_layout
 
         # Step 2a: Forward propagation across lossless ops (never overwrite anchors).
@@ -157,8 +163,10 @@ class AnchorFirstInitializer:
                     bwd[op_id] = bwd[e.dst_op]
                     break
 
-        # Step 2c: Extract minimal hard conflict cut-set (where fwd & bwd meet and disagree).
+        # Step 2c: Stage-1 Same-Domain Orbit Intersection & Minimal Hard Conflict Cut-Set!
         conflicts: list[ConflictEdge] = []
+        orbit_resolutions: dict[int, OrbitIntersectionResult] = {}
+        eliminated_fake: list[int] = []
         for edge in fg.edges.values():
             if edge.src_op in fwd and edge.dst_op in bwd:
                 m_src = fwd[edge.src_op]
@@ -167,8 +175,25 @@ class AnchorFirstInitializer:
                 # if src_op itself already had the exact same bwd demand propagated onto it).
                 if edge.src_op in bwd and bwd[edge.src_op].matrix == m_dst.matrix:
                     continue
+                # Skip multi-input operand edges whose tensor bit-count differs from the consumer's
+                # single primary anchor (e.g. WGMMA(M,K) anchor vs RHS operand B(K,N) of different shape).
+                if m_src.matrix.num_rows != m_dst.matrix.num_rows:
+                    continue
                 if m_src.matrix != m_dst.matrix or m_src.in_dims != m_dst.in_dims:
+                    src_node = fg.nodes[edge.src_op]
                     dst_node = fg.nodes[edge.dst_op]
+                    if enable_orbit_intersection and m_src.in_dims == m_dst.in_dims:
+                        orb_s = orbit_from_node(src_node, m_src)
+                        orb_d = orbit_from_node(dst_node, m_dst)
+                        ores = OrbitIntersectionSolver.intersect(orb_s, orb_d)
+                        orbit_resolutions[edge.edge_id] = ores
+                        if ores.eliminated_fake_conflict:
+                            # Pure zero-cost local orbit alignment (reg rename / warp align) is resolved
+                            # immediately in Stage 1. Paired contraction-axis P_K alignment is resolved
+                            # in Stage 1 when suppress_paired_contraction=True, or tagged for BPP paired_onchip.
+                            if ores.resolution_kind != "orbit_contraction_pk" or suppress_paired_contraction:
+                                eliminated_fake.append(edge.edge_id)
+                                continue
                     conflicts.append(
                         ConflictEdge(
                             edge_id=edge.edge_id,
@@ -181,7 +206,7 @@ class AnchorFirstInitializer:
                         )
                     )
 
-        # Step 2d: Detect multi-consumer FanOut conflicts on load nodes.
+        # Step 2d: Detect multi-consumer FanOut conflicts on load nodes (SMEM vs SMEM conflicts).
         fanouts: list[FanOutConflict] = []
         for op_id, node in fg.nodes.items():
             if node.op_kind != "load":
@@ -216,4 +241,26 @@ class AnchorFirstInitializer:
             node_backward_layouts=bwd,
             conflicts=tuple(conflicts),
             fanout_conflicts=tuple(fanouts),
+            orbit_resolutions=orbit_resolutions,
+            eliminated_fake_conflicts=tuple(eliminated_fake),
+        )
+
+
+class OrbitLayoutInference:
+    """Stage 1 Entry Point: Same-Domain Anchor Orbit Emission & Intersection."""
+
+    @staticmethod
+    def infer(
+        fg: TileFlowGraph,
+        *,
+        lane_bits: int = 5,
+        warp_bits: int = 3,
+        suppress_paired_contraction: bool = True,
+    ) -> InitResult:
+        return AnchorFirstInitializer.initialize(
+            fg,
+            lane_bits=lane_bits,
+            warp_bits=warp_bits,
+            enable_orbit_intersection=True,
+            suppress_paired_contraction=suppress_paired_contraction,
         )

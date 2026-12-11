@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import time
 from dataclasses import dataclass
 from typing import Sequence
@@ -11,7 +12,7 @@ import tvm_ffi
 
 from laypipe._ffi import load_core
 from laypipe.ir import CarrierSpec, FlowNode, JointPlan, TileFlowGraph
-from laypipe.schedule import VerificationReport, VerifiedPlan, get_hardware_spec
+from laypipe.schedule import GpuHardwareSpec, VerificationReport, VerifiedPlan, get_hardware_spec
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,11 +339,105 @@ def _compute_node_costs(
     return base + s2r_cost, s2r_cost
 
 
+def compute_mio_and_short_sb_cost(
+    fg: TileFlowGraph,
+    plan: JointPlan,
+    report: VerificationReport,
+    regime: HardwareRegime,
+) -> tuple[float, float]:
+    """E2/E3 calibrated unified MIO queue load & short_scoreboard dependency chain cost.
+
+    On NVIDIA Hopper/Ampere SMs, `LDGSTS` (`cp.async`), `LDS/STS`, and `SHFL` contend on the
+    SAME MIO instruction queue:
+      T_MIO = T_LDGSTS + T_LDS_STS + T_SHFL
+    Meanwhile, Hopper `WGMMA-SS` consumes SMEM directly without SIMT `LDS`, leaving MIO headroom.
+    Additionally, when active warps/SM are low (e.g. `num_warps <= 4` and `cta/SM <= 2`),
+    back-to-back `SHFL` butterfly chains stall on `short_scoreboard`.
+    """
+    has_wgmma = any(n.op_kind == "wgmma" for n in fg.nodes.values())
+    t_ldgsts = 0.0
+    t_lds_sts = 0.0
+    t_shfl = 0.0
+    total_shfl_rounds = 0
+
+    for eid, cs in plan.carriers.items():
+        edge = fg.edges.get(eid)
+        if edge is None or not edge.in_loop:
+            continue
+        dst_node = fg.nodes.get(edge.dst_op)
+        tbytes = max(0, edge.tile_bytes)
+        if cs.storage_scope == "shared.dyn":
+            # TMA runs asynchronously off the MIO queue; cp.async (LDGSTS) consumes MIO slots
+            uses_tma = bool(
+                cs.absorption is not None
+                and cs.absorption.can_tma
+                and cs.sync_protocol in ("merged_ring_mbarrier", "tma_mbarrier")
+            )
+            if not uses_tma and cs.version_count >= 2:
+                t_ldgsts += max(6.0, tbytes / 512.0)
+            # WGMMA directly consumes SMEM operand without SIMT LDS; non-WGMMA consumers issue LDS
+            if not (has_wgmma and dst_node is not None and dst_node.op_kind == "wgmma"):
+                t_lds_sts += max(8.0, tbytes / 256.0)
+            if cs.stop_point == "stop0_cvt":
+                t_lds_sts += max(12.0, tbytes / 256.0)
+        if cs.shfl_rounds > 0:
+            total_shfl_rounds += cs.shfl_rounds
+            # Each butterfly round issues 1 SHFL per active register word across the warp
+            t_shfl += 16.0 * float(cs.shfl_rounds) * (1.0 if has_wgmma else 1.45)
+
+    t_mio = t_ldgsts + t_lds_sts + t_shfl
+    # E3 mb_d3 law: low active warps expose short_scoreboard latency on serial SHFL chains
+    active_warps_sm = max(1, plan.num_warps * max(1, report.est_cta_per_sm))
+    low_warp_mult = 1.6 if active_warps_sm <= 8 else (1.15 if active_warps_sm <= 16 else 0.75)
+    t_short_sb = 22.0 * float(total_shfl_rounds) * low_warp_mult
+    return t_mio, t_short_sb
+
+
+def compute_wave_quantization_factor(
+    tile_shape: tuple[int, ...],
+    problem_shape: tuple[int, ...] | None,
+    est_cta_per_sm: int,
+    num_sms: int = 114,
+) -> tuple[float, float]:
+    """Compute GPU-wide (wave_waste_mult, sm_throughput_norm) from E5 Multi-CTA Wave Law.
+
+    Returns:
+      - `wave_waste`: >= 1.0 tail-wave idle SM multiplier;
+      - `gpu_norm`: factor multiplying single-CTA II to yield GPU-wide relative time
+                    `II_cta / (tile_area * eff_ctas) * wave_waste`.
+    """
+    if (
+        problem_shape is None
+        or len(problem_shape) < 2
+        or len(tile_shape) < 2
+        or tile_shape[0] <= 0
+        or tile_shape[1] <= 0
+    ):
+        return 1.0, 1.0
+    m_dim, n_dim = int(problem_shape[0]), int(problem_shape[1])
+    bm, bn = int(tile_shape[0]), int(tile_shape[1])
+    grid_ctas = max(1, math.ceil(m_dim / bm) * math.ceil(n_dim / bn))
+    ctas = max(1, int(est_cta_per_sm))
+    eff_ctas = min(float(ctas), 4.0)
+    sms = max(1, int(num_sms))
+    sm_wave_slots = sms * max(1, min(ctas, 2))
+    wave_waste = (math.ceil(grid_ctas / sm_wave_slots) * sm_wave_slots) / float(grid_ctas)
+    sm_tail = (math.ceil(grid_ctas / sms) * sms) / float(grid_ctas)
+    wave_mult = 0.5 * wave_waste + 0.5 * sm_tail
+    tile_area = float(bm * bn)
+    # Normalized around canonical 128x128 single-CTA reference tile (16384 elems)
+    gpu_norm = (16384.0 / (tile_area * eff_ctas)) * wave_mult
+    return wave_mult, gpu_norm
+
+
 def evaluate_plan_regimes(
     fg: TileFlowGraph,
     plan: JointPlan,
     report: VerificationReport,
     regimes: Sequence[HardwareRegime] = SIX_HARDWARE_REGIMES,
+    *,
+    problem_shape: tuple[int, ...] | None = None,
+    hw: GpuHardwareSpec | None = None,
 ) -> tuple[tuple[float, ...], tuple[float, ...]]:
     """Evaluate exact Max-Plus II and occupancy-adjusted cycle cost across all regimes.
 
@@ -480,32 +575,52 @@ def evaluate_plan_regimes(
         )
     ]
 
-    # Occupancy & spill multipliers (calibrated online in M4 Gray-Box BO)
+    # Occupancy, MIO contention, short_scoreboard, spill, and GPU Wave Quantization multipliers
     adjusted: list[float] = []
-    spill_mult = 1.35 if report.spill_risk else 1.0
+    spill_mult = 1.35 if (report.spill_risk and not report.reg_near_cliff) else (
+        1.10 if report.spill_risk else 1.0
+    )
+    num_sms = hw.num_sms if hw is not None else 114
+    wave_mult, gpu_norm = compute_wave_quantization_factor(
+        plan.tile_shape, problem_shape, report.est_cta_per_sm, num_sms=num_sms
+    )
+    has_wave_model = problem_shape is not None and len(problem_shape) >= 2 and len(plan.tile_shape) >= 2
     for ii, regime in zip(raw_ii, regimes):
-        occ_mult = 1.0 if report.est_cta_per_sm >= 2 else regime.occ_1cta_penalty
-        adjusted.append(ii * occ_mult * spill_mult)
+        t_mio, t_short_sb = compute_mio_and_short_sb_cost(fg, plan, report, regime)
+        # Stage 3a unified max(·): HBM/TC/WG critical path vs MIO queue vs short_scoreboard!
+        ii_phys = max(ii, t_mio, t_short_sb)
+        if has_wave_model:
+            # Multi-CTA SM-normalized GPU time with exact wave quantization
+            adjusted.append(ii_phys * gpu_norm * spill_mult)
+        else:
+            occ_mult = 1.0 if report.est_cta_per_sm >= 2 else regime.occ_1cta_penalty
+            adjusted.append(ii_phys * occ_mult * spill_mult)
 
     return tuple(adjusted), tuple(raw_ii)
 
 
 class IntervalMaxPlusPruner:
-    """Stage 1 conservative 6-regime epsilon-Pareto pruner backed by C++17."""
+    """Stage 1/3a conservative 6-regime epsilon-Pareto pruner backed by C++17."""
 
     def __init__(
         self,
         regimes: Sequence[HardwareRegime] | None = None,
         eps: float = 0.08,
         arch: str | None = None,
+        problem_shape: tuple[int, ...] | None = None,
+        hw: GpuHardwareSpec | None = None,
     ) -> None:
+        self.hw = hw if hw is not None else (get_hardware_spec(arch) if arch is not None else None)
         if regimes is not None:
             self.regimes = tuple(regimes)
         elif arch is not None:
             self.regimes = get_hardware_regimes(arch)
+        elif self.hw is not None:
+            self.regimes = get_hardware_regimes(self.hw.arch)
         else:
             self.regimes = SIX_HARDWARE_REGIMES
         self.eps = float(eps)
+        self.problem_shape = problem_shape
 
     def prune(
         self,
@@ -536,12 +651,21 @@ class IntervalMaxPlusPruner:
         spill_flags: list[int] = []
 
         for vp in legal:
-            adj, raw = evaluate_plan_regimes(fg, vp.plan, vp.report, self.regimes)
+            adj, raw = evaluate_plan_regimes(
+                fg,
+                vp.plan,
+                vp.report,
+                self.regimes,
+                problem_shape=self.problem_shape,
+                hw=self.hw,
+            )
             adj_costs.append(adj)
             raw_iis.append(raw)
             costs_flat.extend(adj)
-            safety_tiers.append(int(vp.report.est_cta_per_sm))
-            spill_flags.append(1 if vp.report.spill_risk else 0)
+            # Treat reg_near_cliff (+/-16r margin) conservatively so ptxas gets final say
+            eff_tier = max(2, int(vp.report.est_cta_per_sm)) if vp.report.reg_near_cliff else int(vp.report.est_cta_per_sm)
+            safety_tiers.append(eff_tier)
+            spill_flags.append(0 if vp.report.reg_near_cliff else (1 if vp.report.spill_risk else 0))
 
         prune_fn = _get_fn("laypipe.pruning.epsilon_pareto_prune")
         pareto_idx_set = {

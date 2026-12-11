@@ -1,6 +1,22 @@
-"""LayPipe: Symmetric Layout x Pipeline joint compiler and tuning system."""
+"""LayPipe: 5-Stage Symmetric Layout x Pipeline Joint Compiler & Tuning System."""
 
 from ._ffi import load_core, load_tilelang_plugin
+from .compiler import (
+    CompilationResult,
+    LayPipeCompiler,
+    Stage0Output,
+    Stage1Output,
+    Stage2Output,
+)
 
-__version__ = "0.1.0"
-__all__ = ["__version__", "load_core", "load_tilelang_plugin"]
+__version__ = "0.2.0"
+__all__ = [
+    "CompilationResult",
+    "LayPipeCompiler",
+    "Stage0Output",
+    "Stage1Output",
+    "Stage2Output",
+    "__version__",
+    "load_core",
+    "load_tilelang_plugin",
+]

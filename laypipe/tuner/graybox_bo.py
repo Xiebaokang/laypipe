@@ -152,10 +152,12 @@ class CalibratedPhysicsPrior:
         spill_term = (
             math.log1p(feat.actual_stack_bytes + feat.actual_spill_bytes) / 6.0
             if (feat.actual_stack_bytes + feat.actual_spill_bytes) > 0
-            else float(feat.vector[36]) * 0.5  # spill_or_risk_flag
+            else float(feat.spill_or_risk_flag) * 0.5
         )
         downgrade_term = math.log1p(max(0.0, feat.downgrade_cost_cyc)) / 5.0
-        repack_offset = math.log1p(max(0.0, feat.repack_amortized_ratio))
+        repack_offset = math.log1p(max(0.0, feat.repack_amortized_ratio)) + math.log(
+            max(1.0, float(feat.wave_waste))
+        ) * 0.35
         return np.array([1.0, log_tcp, is_1cta, spill_term, downgrade_term], dtype=np.float64), repack_offset
 
     def fit(self, feats: Sequence[FeatureExtractionResult], y_log: Sequence[float]) -> None:
@@ -424,6 +426,121 @@ def select_stratified_coverage_seeds(
     ):
         _add(idx)
 
+    return selected
+
+
+def select_ternary_stratified_seeds(
+    pool_entries: Sequence[tuple[str, tuple[int, ...], JointPlan, FeatureExtractionResult]],
+    limit: int,
+    *,
+    top_k_tiles: int = 3,
+) -> list[str]:
+    """Stage 3b Top-3 Tile x Cross-Carrier x Shallow/Deep Diagonal Stratified Initialization.
+
+    Guarantees crossing strict Nash traps (e.g. FP8 MLA (Native,s1) -> (Decoupled,s3)
+    and W4A16 64x64 noWS vs 128x128 WS) within the initial B=4..6 evaluations!
+    """
+    if not pool_entries or limit <= 0:
+        return []
+
+    def _mean_cyc(feat: FeatureExtractionResult) -> float:
+        return float(np.mean(feat.regime_cycles)) if feat.regime_cycles else 1e9
+
+    def _carrier_mode(plan: JointPlan) -> str:
+        stops = {cs.stop_point for cs in plan.carriers.values()}
+        kinds = {cs.carrier_kind for cs in plan.carriers.values()}
+        scopes = {cs.storage_scope for cs in plan.carriers.values()}
+        if "DecoupledFanOut" in kinds or "fanout_decouple" in stops:
+            return "decoupled"
+        if "FiltrationSHFL" in kinds or "stop1c_filtration_shfl" in stops:
+            return "filtration_shfl"
+        if "stop2_prepack_hbm" in stops:
+            return "prepack_hbm"
+        if "stop1a_s2r" in stops and "shared.dyn" in scopes:
+            return "smem_ss"
+        if "paired_onchip" in stops:
+            return "reg_rs"
+        if "stop0_cvt" in stops:
+            return "native"
+        return "shared" if "shared.dyn" in scopes else "reg"
+
+    # Rank distinct tile shapes by their best analytical cycle score and pick Top-K tiles
+    by_tile: dict[tuple[int, ...], list[tuple[str, JointPlan, FeatureExtractionResult]]] = {}
+    for fp, ts, pl, ft in pool_entries:
+        by_tile.setdefault(ts, []).append((fp, pl, ft))
+
+    ranked_tiles = sorted(
+        by_tile.keys(),
+        key=lambda ts: min(_mean_cyc(ft) for _, _, ft in by_tile[ts]),
+    )
+    focus_tiles = ranked_tiles[: max(1, min(top_k_tiles, len(ranked_tiles)))]
+
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(fp: str) -> None:
+        if fp not in seen and len(selected) < limit:
+            seen.add(fp)
+            selected.append(fp)
+
+    # 1. Round-robin across Top-K tiles FIRST so EVERY focus tile is guaranteed coverage,
+    #    while cycling across (deepest stage >=3, mid stage, shallow stage d=1) so GP-BO
+    #    always observes strong variance along both Tile AND Pipeline depth!
+    tile_mode_lists: dict[tuple[int, ...], list[list[tuple[str, JointPlan, FeatureExtractionResult]]]] = {}
+    for ts in focus_tiles:
+        by_mode: dict[str, list[tuple[str, JointPlan, FeatureExtractionResult]]] = {}
+        for item in by_tile[ts]:
+            by_mode.setdefault(_carrier_mode(item[1]), []).append(item)
+        tile_mode_lists[ts] = sorted(
+            by_mode.values(),
+            key=lambda lst: min(_mean_cyc(x[2]) for x in lst),
+        )
+
+    def _pick_by_stage_pref(
+        items: list[tuple[str, JointPlan, FeatureExtractionResult]], pref: str
+    ) -> str:
+        if pref == "deepest":
+            max_d = max(x[1].pipeline_stages for x in items)
+            sub = [x for x in items if x[1].pipeline_stages >= max(3, max_d - 1)]
+        elif pref == "shallow":
+            sub = [x for x in items if x[1].pipeline_stages <= 1]
+        else:
+            sub = [x for x in items if x[1].pipeline_stages >= 2]
+        pool_sub = sub if sub else items
+        return min(pool_sub, key=lambda x: _mean_cyc(x[2]))[0]
+
+    # Round 1: Best carrier per focus tile, preferring deepest legal pipeline (jumps Nash traps!)
+    for idx_t, ts in enumerate(focus_tiles):
+        if tile_mode_lists[ts]:
+            pref = "deepest" if idx_t % 2 == 0 else "mid"
+            _add(_pick_by_stage_pref(tile_mode_lists[ts][0], pref))
+
+    # Round 2: Second distinct carrier mode per focus tile (cross-carrier diagonal!)
+    for idx_t, ts in enumerate(focus_tiles):
+        modes = tile_mode_lists[ts]
+        if len(modes) >= 2:
+            pref = "shallow" if idx_t == 0 else "deepest"
+            _add(_pick_by_stage_pref(modes[1], pref))
+
+    # Round 3: Guarantee both shallow (d=1) and deepest (d>=3) global representatives exist
+    shallow = [x for x in pool_entries if x[2].pipeline_stages <= 1]
+    if shallow:
+        _add(min(shallow, key=lambda x: _mean_cyc(x[3]))[0])
+    deepest_d = max(x[2].pipeline_stages for x in pool_entries)
+    deepest = [x for x in pool_entries if x[2].pipeline_stages == deepest_d]
+    if deepest:
+        _add(min(deepest, key=lambda x: _mean_cyc(x[3]))[0])
+
+    # Round 4: Remaining distinct carrier modes across focus tiles & remaining tile shapes
+    for ts in focus_tiles:
+        for mode_items in tile_mode_lists[ts][2:]:
+            _add(_pick_by_stage_pref(mode_items, "deepest"))
+    for ts in ranked_tiles[len(focus_tiles) :]:
+        _add(min(by_tile[ts], key=lambda x: _mean_cyc(x[2]))[0])
+
+    # Round 5: Fill any leftover init slots by global best analytical score
+    for fp, _ts, _pl, _ft in sorted(pool_entries, key=lambda x: _mean_cyc(x[3])):
+        _add(fp)
     return selected
 
 
@@ -736,13 +853,22 @@ class GrayBoxJointTuner:
         convergence_patience: int | None = None,
         min_rel_gain: float = 0.005,
         hw: object | None = None,
+        problem_shape: tuple[int, ...] | None = None,
+        warp_choices: Sequence[int] | None = None,
+        ptxas_prefilter_fn: Callable[[object, object, JointPlan, VerificationReport], PtxasResourceLedger | None] | None = None,
+        prune_async_zero_basin: bool = True,
+        top_k_init_tiles: int = 3,
     ) -> TileShapeTuningResult:
-        """Jointly co-search (BM, BN) Tile-Shape x Layout x Pipeline x Post-WS Schedule.
+        """Stage 3 Ternary Co-Search: U(Tile, Warps) x L(Layout Stops) x P(Stages, WS, Post-WS).
 
-        For each candidate `tile_shape`, builds the PrimFunc via `prim_func_builder`,
-        lifts its TileFlowGraph via C++ `extract_tile_flow_from_prim_func`, runs BPP +
-        `SymmetricScheduleConstructor` + `UnifiedVerifier` + `IntervalMaxPlusPruner`,
-        and merges all surviving Pareto candidates into ONE unified Gray-Box BO loop.
+        For each candidate `(tile_shape, num_warps)`:
+          1. Builds the IR via `prim_func_builder`, lifts its Stage-0/1 TileFlowGraph + ELL;
+          2. Runs Stage-2 BPP (with Orbit + Stop 1c Filtration + FanOut + Duality) +
+             `SymmetricScheduleConstructor` + `UnifiedVerifier` (`±16r` soft margin) +
+             `IntervalMaxPlusPruner` (Wave Quantization + unified MIO + short_scoreboard);
+          3. Merges all surviving candidates into ONE unified Gray-Box BO loop with
+             Top-3 Tile cross-carrier diagonal stratified init and real-time `ptxas(regs, smem, async_cp)`
+             feedback & `async_cp == 0` basin pruning!
         """
         from dataclasses import replace
 
@@ -751,7 +877,9 @@ class GrayBoxJointTuner:
 
         resolved_hw = hw if hw is not None else get_hardware_spec("auto")
         constructor = SymmetricScheduleConstructor(hw=resolved_hw)
-        pruner = IntervalMaxPlusPruner(arch=resolved_hw.arch)
+        pruner = IntervalMaxPlusPruner(
+            arch=resolved_hw.arch, problem_shape=problem_shape, hw=resolved_hw
+        )
 
         # Per-shape lifted artifacts + merged candidate pool keyed by plan fingerprint
         shape_artifacts: dict[tuple[int, ...], tuple[object, object]] = {}
@@ -760,30 +888,33 @@ class GrayBoxJointTuner:
         ] = {}
         per_shape_legal: dict[tuple[int, ...], int] = {}
         per_shape_pruned: dict[tuple[int, ...], int] = {}
-        init_fps: list[str] = []
+
+        eff_warps = tuple(int(w) for w in warp_choices) if warp_choices else (int(getattr(base_config, "num_warps", 8)),)
 
         for ts in tile_shapes:
             ts_tuple = tuple(int(x) for x in ts)
             func = prim_func_builder(ts_tuple)
-            ext = extract_tile_flow_from_prim_func(func)
+            ext = extract_tile_flow_from_prim_func(func, hw=resolved_hw)
             fg = ext.graph
             shape_artifacts[ts_tuple] = (func, ext)
 
-            cfg_ts = replace(base_config, tile_shape=ts_tuple)
-            pool = constructor.construct(fg, config=cfg_ts)
-            per_shape_legal[ts_tuple] = len(pool.legal_plans)
-            if not pool.legal_plans:
+            all_legal_for_ts: list[VerifiedPlan] = []
+            for nw in eff_warps:
+                cfg_ts = replace(base_config, tile_shape=ts_tuple, num_warps=nw)
+                pool = constructor.construct(fg, config=cfg_ts)
+                all_legal_for_ts.extend(pool.legal_plans)
+
+            per_shape_legal[ts_tuple] = len(all_legal_for_ts)
+            if not all_legal_for_ts:
                 per_shape_pruned[ts_tuple] = 0
                 continue
 
-            pruned = pruner.prune(fg, pool.legal_plans)
+            pruned = pruner.prune(fg, all_legal_for_ts)
             survivors = list(pruned.kept_candidates)
             per_shape_pruned[ts_tuple] = len(survivors)
 
-            # Seed stratified coverage with top `init_per_shape` diverse survivors per tile shape
-            seed_idxs = select_stratified_coverage_seeds(survivors, limit=min(init_per_shape, len(survivors)))
-            for s_idx, sc in enumerate(survivors):
-                fp = sc.plan.fingerprint()
+            for sc in survivors:
+                fp = sc.plan.fingerprint(resolved_hw.arch)
                 if fp in pool_by_fp:
                     continue
                 feat = extract_joint_features(
@@ -792,10 +923,20 @@ class GrayBoxJointTuner:
                     sc.report,
                     regime_cycles=sc.regime_cycles,
                     regimes=pruner.regimes,
+                    problem_shape=problem_shape,
+                    hw=resolved_hw,
                 )
                 pool_by_fp[fp] = (ts_tuple, fg, sc.plan, sc.report, feat)
-                if s_idx in seed_idxs:
-                    init_fps.append(fp)
+
+        init_limit = min(
+            budget,
+            max(len(tile_shapes) * max(1, init_per_shape), min(6, len(pool_by_fp))),
+        )
+        init_fps = select_ternary_stratified_seeds(
+            [(fp, tup[0], tup[2], tup[4]) for fp, tup in pool_by_fp.items()],
+            limit=init_limit,
+            top_k_tiles=top_k_init_tiles,
+        )
 
         if not pool_by_fp:
             empty_res = TuningResult(
@@ -827,6 +968,8 @@ class GrayBoxJointTuner:
         vclf = ValidityClassifier()
 
         measured_fps: set[str] = set()
+        pruned_basin_fps: set[str] = set()
+        async_zero_signatures: set[tuple[tuple[int, ...], tuple[tuple[int, str, str], ...]]] = set()
         ok_feats: list[FeatureExtractionResult] = []
         ok_y_log: list[float] = []
         all_vecs: list[np.ndarray] = []
@@ -839,6 +982,12 @@ class GrayBoxJointTuner:
         best_latency: float | None = None
         best_step = -1
 
+        def _layout_sig(plan_i: JointPlan) -> tuple[tuple[int, str, str], ...]:
+            return tuple(
+                (eid, plan_i.carriers[eid].stop_point, plan_i.carriers[eid].storage_scope)
+                for eid in sorted(plan_i.carriers)
+            )
+
         def _record(step_i: int, fp: str, phase: str, mu: float | None, sd: float | None, pv: float, cei: float) -> None:
             nonlocal best_shape, best_plan, best_report, best_latency, best_step
             ts_t, fg_i, plan_i, rep_i, base_f = pool_by_fp[fp]
@@ -846,12 +995,40 @@ class GrayBoxJointTuner:
             measured_fps.add(fp)
             outcome = eval_fn(func_i, ext_i, plan_i, rep_i)
             feat_real = extract_joint_features(
-                fg_i, plan_i, rep_i, ledger=outcome.ledger, regime_cycles=base_f.regime_cycles
+                fg_i,
+                plan_i,
+                rep_i,
+                ledger=outcome.ledger,
+                regime_cycles=base_f.regime_cycles,
+                problem_shape=problem_shape,
+                hw=resolved_hw,
             )
             pool_by_fp[fp] = (ts_t, fg_i, plan_i, rep_i, feat_real)
             all_vecs.append(feat_real.vector)
             is_ok = bool(outcome.ok and outcome.latency_us is not None and outcome.latency_us > 0.0)
             all_valid.append(is_ok)
+
+            # Real-time ptxas async_cp == 0 basin detection: if a multi-stage SMEM plan fails to emit
+            # ANY hardware async copy (LDGSTS/UTMALDG/cp.async), prune deeper stages in the same basin!
+            if (
+                prune_async_zero_basin
+                and outcome.ledger is not None
+                and outcome.ledger.compile_ok
+                and plan_i.pipeline_stages >= 2
+                and outcome.ledger.async_cp_count == 0
+                and any(cs.storage_scope == "shared.dyn" for cs in plan_i.carriers.values())
+            ):
+                sig_key = (ts_t, _layout_sig(plan_i))
+                async_zero_signatures.add(sig_key)
+                for c_fp, (c_ts, _c_fg, c_pl, _c_rep, _c_ft) in pool_by_fp.items():
+                    if (
+                        c_fp not in measured_fps
+                        and c_ts == ts_t
+                        and c_pl.pipeline_stages > plan_i.pipeline_stages
+                        and _layout_sig(c_pl) == sig_key[1]
+                    ):
+                        pruned_basin_fps.add(c_fp)
+
             if is_ok and outcome.latency_us is not None:
                 ok_feats.append(feat_real)
                 ok_y_log.append(math.log(outcome.latency_us))
@@ -880,13 +1057,17 @@ class GrayBoxJointTuner:
 
         step = 0
         for fp in init_fps[:budget]:
-            if fp not in measured_fps:
+            if fp not in measured_fps and fp not in pruned_basin_fps:
                 _record(step, fp, "init_stratified", None, None, 1.0, 0.0)
                 step += 1
 
         no_improve = 0
         while step < budget:
-            unmeasured = [(fp, tup) for fp, tup in pool_by_fp.items() if fp not in measured_fps]
+            unmeasured = [
+                (fp, tup)
+                for fp, tup in pool_by_fp.items()
+                if fp not in measured_fps and fp not in pruned_basin_fps
+            ]
             if not unmeasured:
                 break
             vclf.fit(all_vecs, all_valid)
@@ -913,7 +1094,52 @@ class GrayBoxJointTuner:
                     tie = -mu_g
                 ranked.append((cei, tie, fp, mu_g, sd_r, pv))
             ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
-            cei_v, _, fp_next, mu_n, sd_n, pv_n = ranked[0]
+
+            selected = None
+            for cand in ranked:
+                cei_v, _, fp_c, mu_n, sd_n, pv_n = cand
+                if ptxas_prefilter_fn is not None:
+                    ts_c, fg_c, pl_c, rp_c, base_fc = pool_by_fp[fp_c]
+                    func_c, ext_c = shape_artifacts[ts_c]
+                    lg = ptxas_prefilter_fn(func_c, ext_c, pl_c, rp_c)
+                    if lg is not None:
+                        upd_fc = extract_joint_features(
+                            fg_c,
+                            pl_c,
+                            rp_c,
+                            ledger=lg,
+                            regime_cycles=base_fc.regime_cycles,
+                            problem_shape=problem_shape,
+                            hw=resolved_hw,
+                        )
+                        pool_by_fp[fp_c] = (ts_c, fg_c, pl_c, rp_c, upd_fc)
+                        if not lg.compile_ok or not lg.passed_gate:
+                            pruned_basin_fps.add(fp_c)
+                            all_vecs.append(upd_fc.vector)
+                            all_valid.append(False)
+                            history.append(
+                                TuningRecord(
+                                    step=step,
+                                    plan_fp=fp_c,
+                                    plan_tag=pl_c.plan_tag,
+                                    phase="ptxas_prefilter_reject",
+                                    ok=False,
+                                    latency_us=None,
+                                    predicted_mean_log=mu_n,
+                                    predicted_std_log=sd_n,
+                                    p_valid=pv_n,
+                                    cei_score=cei_v,
+                                    actual_or_est_cta=upd_fc.actual_or_est_cta,
+                                    error_msg=lg.reject_reason,
+                                )
+                            )
+                            continue
+                selected = cand
+                break
+
+            if selected is None:
+                break
+            cei_v, _, fp_next, mu_n, sd_n, pv_n = selected
             prev_best = best_latency
             _record(step, fp_next, "graybox_bo", mu_n, sd_n, pv_n, cei_v)
             step += 1
@@ -950,4 +1176,32 @@ class GrayBoxJointTuner:
             per_shape_legal_counts=per_shape_legal,
             per_shape_pruned_counts=per_shape_pruned,
             tuning_result=t_res,
+        )
+
+    def co_search_ternary(
+        self,
+        prim_func_builder: Callable[[tuple[int, ...]], object],
+        tile_shapes: Sequence[tuple[int, ...]],
+        warp_choices: Sequence[int],
+        base_config: object,
+        eval_fn: Callable[[object, object, JointPlan, VerificationReport], EvalOutcome],
+        *,
+        problem_shape: tuple[int, ...] | None = None,
+        budget: int = 10,
+        hw: object | None = None,
+        ptxas_prefilter_fn: Callable[[object, object, JointPlan, VerificationReport], PtxasResourceLedger | None] | None = None,
+    ) -> TileShapeTuningResult:
+        """Stage 3 First-Class Ternary Joint Decision over U(Tile, Warps) x L x P."""
+        return self.co_search_tile_shapes(
+            prim_func_builder=prim_func_builder,
+            tile_shapes=tile_shapes,
+            base_config=base_config,
+            eval_fn=eval_fn,
+            budget=budget,
+            hw=hw,
+            problem_shape=problem_shape,
+            warp_choices=warp_choices,
+            ptxas_prefilter_fn=ptxas_prefilter_fn,
+            prune_async_zero_basin=True,
+            top_k_init_tiles=3,
         )

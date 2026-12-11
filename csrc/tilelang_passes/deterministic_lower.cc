@@ -102,6 +102,7 @@ class TirSummaryCollector : public StmtExprVisitor {
   bool post_ws_async_wgmma_applied = false;
   bool post_ws_pingpong_applied = false;
   int64_t branch_smem_clones = 0;
+  int64_t filtration_shfl_ops = 0;
   int64_t ws_producer_reg = 0;
   int64_t ws_consumer_reg = 0;
 
@@ -1152,6 +1153,9 @@ tvm::ffi::String ExtractTirSummaryJson(PrimFunc func) {
   if (auto opt_bc = func->GetAttr<Integer>("laypipe.branch_smem_clones")) {
     collector.branch_smem_clones = opt_bc.value()->value;
   }
+  if (auto opt_fs = func->GetAttr<Integer>("laypipe.filtration_shfl_ops")) {
+    collector.filtration_shfl_ops = opt_fs.value()->value;
+  }
   if (auto opt_pr = func->GetAttr<Integer>("laypipe.ws_producer_reg")) {
     collector.ws_producer_reg = opt_pr.value()->value;
   }
@@ -1195,6 +1199,7 @@ tvm::ffi::String ExtractTirSummaryJson(PrimFunc func) {
       << "\"post_ws_async_wgmma_applied\":" << (collector.post_ws_async_wgmma_applied ? "true" : "false") << ","
       << "\"post_ws_pingpong_applied\":" << (collector.post_ws_pingpong_applied ? "true" : "false") << ","
       << "\"branch_smem_clones\":" << collector.branch_smem_clones << ","
+      << "\"filtration_shfl_ops\":" << collector.filtration_shfl_ops << ","
       << "\"ws_producer_reg\":" << collector.ws_producer_reg << ","
       << "\"ws_consumer_reg\":" << collector.ws_consumer_reg << ","
       << "\"has_set_max_nreg\":" << (collector.has_set_max_nreg ? "true" : "false") << ","
@@ -2141,6 +2146,78 @@ tvm::transform::Pass ApplyBranchSmemClonePass() {
   return tirx::transform::CreatePrimFuncPass(pass_func, 0, "laypipe.ApplyBranchSmemClonePass", {});
 }
 
+/// Stage 4 Stop 1c Lowering: Inject zero-SMEM, zero-barrier warp butterfly shuffles
+/// (`tl::shfl_xor_sync(0xffffffff, val, mask)`) directly onto fragment BufferLoads
+/// using exact F2 Filtration Factorization masks derived in Stage 2.
+class FiltrationShflMutator : public StmtExprMutator {
+ public:
+  explicit FiltrationShflMutator(std::unordered_map<std::string, std::vector<int64_t>> masks_by_buf)
+      : masks_by_buf_(std::move(masks_by_buf)) {}
+
+  int64_t injected_shfl_ops = 0;
+
+  PrimExpr VisitExpr_(const CallNode* op) final {
+    // Do NOT mutate tl.region(...) pointer arguments (TMA / copy region descriptors)
+    if (const auto* op_node = op->op.as<OpNode>()) {
+      if (std::string(op_node->name) == "tl.region") {
+        return tvm::ffi::GetRef<PrimExpr>(op);
+      }
+    }
+    return StmtExprMutator::VisitExpr_(op);
+  }
+
+  PrimExpr VisitExpr_(const BufferLoadNode* op) final {
+    PrimExpr base = StmtExprMutator::VisitExpr_(op);
+    std::string bname = std::string(op->buffer->name);
+    auto it = masks_by_buf_.find(bname);
+    if (it == masks_by_buf_.end() || it->second.empty()) {
+      return base;
+    }
+    PrimExpr cur = base;
+    DataType dt = op->dtype;
+    for (int64_t xor_mask : it->second) {
+      if (xor_mask <= 0 || xor_mask >= 32) {
+        continue;
+      }
+      cur = Call(dt, builtin::call_extern(),
+                 {StringImm("tl::shfl_xor_sync"), IntImm(DataType::UInt(32), 0xffffffffU), cur,
+                  IntImm(DataType::Int(32), xor_mask)});
+      ++injected_shfl_ops;
+    }
+    return cur;
+  }
+
+ private:
+  std::unordered_map<std::string, std::vector<int64_t>> masks_by_buf_;
+};
+
+tvm::transform::Pass ApplyFiltrationShflPass(
+    ffi::Map<ffi::String, ffi::Array<int64_t>> buffer_shfl_masks) {
+  std::unordered_map<std::string, std::vector<int64_t>> masks_map;
+  for (const auto& kv : buffer_shfl_masks) {
+    std::vector<int64_t> ms;
+    for (int64_t m : kv.second) {
+      ms.push_back(m);
+    }
+    masks_map[std::string(kv.first)] = std::move(ms);
+  }
+  auto pass_func = [masks_map](PrimFunc func, const IRModule& /*mod*/,
+                               const tvm::transform::PassContext& /*ctx*/) -> PrimFunc {
+    if (masks_map.empty()) {
+      return func;
+    }
+    FiltrationShflMutator mut(masks_map);
+    Stmt new_body = mut(func->body);
+    if (mut.injected_shfl_ops > 0) {
+      func.CopyOnWrite()->body = new_body;
+      func = WithAttr(std::move(func), "laypipe.filtration_shfl_ops",
+                      Integer(mut.injected_shfl_ops));
+    }
+    return func;
+  };
+  return tirx::transform::CreatePrimFuncPass(pass_func, 0, "laypipe.ApplyFiltrationShflPass", {});
+}
+
 tvm::transform::Pass ApplyLayPipePlanPass(
     ffi::Map<ffi::String, int64_t> buffer_swizzle_b,
     ffi::Map<ffi::String, ffi::String> buffer_scope_overrides,
@@ -2263,6 +2340,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("laypipe.tilelang.apply_fast_subbyte_cast_pass", ApplyFastSubByteCastPass)
       .def("laypipe.tilelang.apply_post_ws_schedule_pass", ApplyPostWSAsyncWgmmaSchedulePass)
       .def("laypipe.tilelang.apply_branch_smem_clone_pass", ApplyBranchSmemClonePass)
+      .def("laypipe.tilelang.apply_filtration_shfl_pass", ApplyFiltrationShflPass)
       .def("laypipe.tilelang.verify_swizzle_f2_equivalence", VerifySwizzleF2Equivalence);
 }
 

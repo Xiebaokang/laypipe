@@ -24,12 +24,26 @@ class HopperHardwareSpec:
     threads_per_wg: int = 128  # 4 warps per Hopper WarpGroup
     smem_align_bytes: int = 128
     # Architectural ISA capabilities (Hopper sm_90a defaults)
+    num_sms: int = 114  # H100 PCIe = 114 SMs (H100 SXM = 132, auto-detected when arch="auto")
     supports_tma: bool = True
     supports_wgmma: bool = True
-    supports_mma_sr: bool = False  # Hopper WGMMA only supports SS/RS; Ampere mma.sync supports SS/RS/SR/RR
+    # Exact Tensor Core PTX ISA operand memory tiers:
+    # - Hopper sm_90a (`wgmma.mma_async`): A in {Reg, SMEM}, B strictly SMEM-pinned, C/D in Reg (SS/RS only).
+    # - Ampere sm_80 / Ada sm_89 (`mma.sync.aligned`): A in Reg, B in Reg, C/D in Reg (100% RR at ISA level;
+    #   TileLang/CUTLASS DSL `T.gemm(A_shared, B_frag, C)` lowers to `ldmatrix(A_shared->Reg) + mma.sync(RR)`).
+    mma_isa_kind: str = "wgmma"
+    mma_isa_a_tiers: tuple[str, ...] = ("reg", "smem")
+    mma_isa_b_tiers: tuple[str, ...] = ("smem",)
+    mma_isa_c_tier: str = "reg"
+    dsl_gemm_allows_reg_rhs: bool = False  # Hopper WGMMA forbids Reg-RHS; Ampere mma.sync(RR) allows it natively
+    supports_mma_sr: bool = False  # Backward-compatible alias for dsl_gemm_allows_reg_rhs (DSL T.gemm(S,R) -> ldmatrix+mma.sync)
+    supports_ldsm_trans: bool = True  # ldmatrix.sync.aligned.m8n8.x4.trans (Ampere+ / Hopper)
     supports_warp_specialization: bool = True
     supports_setmaxnreg: bool = True
     supports_fp8_tensorcore: bool = True
+    max_shfl_rounds_mma_lds: int = 1  # E3 MIO law: mma.sync + high-LDS MIO-saturated budget
+    max_shfl_rounds_wgmma_ss: int = 3  # E2/E3 law: WGMMA-SS (0-LDS) / Epilogue MIO-free budget
+    reg_soft_margin: int = 16  # G3 law: +/-16 regs soft safety margin before ptxas verification
     default_ring_slot_policy: str = "full_stages"
 
 
@@ -47,14 +61,36 @@ DEFAULT_AMPERE_SPEC = HopperHardwareSpec(
     threads_per_warp=32,
     threads_per_wg=128,
     smem_align_bytes=128,
+    num_sms=108,                   # A100 SXM/PCIe = 108 SMs
     supports_tma=False,
     supports_wgmma=False,
+    mma_isa_kind="mma_sync",
+    mma_isa_a_tiers=("reg",),      # PTX ISA sm_80: mma.sync.aligned takes A strictly in Reg
+    mma_isa_b_tiers=("reg",),      # PTX ISA sm_80: mma.sync.aligned takes B strictly in Reg
+    mma_isa_c_tier="reg",          # PTX ISA sm_80: mma.sync.aligned takes C/D strictly in Reg
+    dsl_gemm_allows_reg_rhs=True,  # DSL T.gemm(A_shared, B_frag, C) -> ldmatrix(A) + mma.sync(Reg,Reg,Reg)
     supports_mma_sr=True,
+    supports_ldsm_trans=True,
     supports_warp_specialization=False,
     supports_setmaxnreg=False,
     supports_fp8_tensorcore=False,
+    max_shfl_rounds_mma_lds=1,
+    max_shfl_rounds_wgmma_ss=1,
+    reg_soft_margin=16,
     default_ring_slot_policy="cp_async_minus_one",
 )
+
+
+def detect_gpu_num_sms(default: int | None = None) -> int | None:
+    """Auto-detect physical SM count on the active CUDA device."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.get_device_properties(0).multi_processor_count)
+    except Exception:
+        pass
+    return default
 
 
 def detect_gpu_arch(default: str = "sm_90a") -> str:
@@ -77,26 +113,35 @@ def detect_gpu_arch(default: str = "sm_90a") -> str:
 def get_hardware_spec(arch: str = "auto") -> HopperHardwareSpec:
     """Return physical SM resource & ISA capability spec for Hopper (`sm_90a`), Ampere (`sm_80`/`sm_86`), or Ada (`sm_89`)."""
     a = arch.lower().strip()
-    if a in ("", "auto", "cuda"):
+    auto_mode = a in ("", "auto", "cuda")
+    if auto_mode:
         a = detect_gpu_arch()
     if a.startswith("sm_80") or "a100" in a or a == "ampere":
-        return DEFAULT_AMPERE_SPEC
-    if a.startswith("sm_86"):
-        return dataclasses.replace(
+        spec = DEFAULT_AMPERE_SPEC
+    elif a.startswith("sm_86"):
+        spec = dataclasses.replace(
             DEFAULT_AMPERE_SPEC,
             arch="sm_86",
             c_smem_bytes=101_376,          # 99 KiB dynamic SMEM ceiling on sm_86
             smem_2cta_cliff_bytes=50_688,  # 49.5 KiB 2-CTA cliff
+            num_sms=84,
         )
-    if a.startswith("sm_89") or "ada" in a or "l40" in a:
-        return dataclasses.replace(
+    elif a.startswith("sm_89") or "ada" in a or "l40" in a:
+        spec = dataclasses.replace(
             DEFAULT_AMPERE_SPEC,
             arch="sm_89",
             c_smem_bytes=101_376,          # 99 KiB dynamic SMEM ceiling on sm_89
             smem_2cta_cliff_bytes=50_688,
+            num_sms=142,
             supports_fp8_tensorcore=True,
         )
-    return DEFAULT_HOPPER_SPEC
+    else:
+        spec = DEFAULT_HOPPER_SPEC
+    if auto_mode:
+        live_sms = detect_gpu_num_sms()
+        if live_sms is not None and live_sms > 0:
+            spec = dataclasses.replace(spec, num_sms=live_sms)
+    return spec
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +168,7 @@ class VerificationReport:
     spill_risk: bool
     deadlock_free: bool
     async_contract_ok: bool
+    reg_near_cliff: bool = False
 
 
 def _align_up(value: int, step: int) -> int:
@@ -297,17 +343,23 @@ class UnifiedVerifier:
             cta_total_regs = cta_threads * est_regs_aligned
 
         spill_risk = est_regs_raw > effective_cap
-        if est_regs_raw > hw.max_regs_per_thread:
+        soft_margin = max(0, int(hw.reg_soft_margin))
+        if est_regs_raw > hw.max_regs_per_thread + soft_margin:
             violations.append(
-                f"Estimated live registers ({est_regs_raw}) exceeds max 255 regs/thread"
+                f"Estimated live registers ({est_regs_raw}) exceeds max 255+{soft_margin} regs/thread"
             )
-        elif is_ws and est_regs_raw > effective_cap:
+        elif is_ws and est_regs_raw > effective_cap + soft_margin:
             violations.append(
-                f"Consumer live registers ({est_regs_raw}) exceeds WG setmaxnreg cap ({effective_cap})"
+                f"Consumer live registers ({est_regs_raw}) exceeds WG setmaxnreg cap ({effective_cap}+{soft_margin})"
             )
 
         reg_2cta_cliff = _align_down(hw.rf_per_sm // (2 * cta_threads), hw.reg_granularity)
         reg_margin_2cta = reg_2cta_cliff - est_regs_aligned
+        reg_near_cliff = (
+            abs(reg_margin_2cta) <= soft_margin
+            or (est_regs_raw > effective_cap and est_regs_raw <= effective_cap + soft_margin)
+            or (est_regs_raw > hw.max_regs_per_thread and est_regs_raw <= hw.max_regs_per_thread + soft_margin)
+        )
 
         max_cta_by_warps = hw.max_warps_per_sm // num_warps
         if total_smem == 0:
@@ -417,6 +469,7 @@ class UnifiedVerifier:
             spill_risk=spill_risk,
             deadlock_free=deadlock_free,
             async_contract_ok=async_contract_ok,
+            reg_near_cliff=reg_near_cliff,
         )
 
     @staticmethod

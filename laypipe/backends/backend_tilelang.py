@@ -101,6 +101,9 @@ class TileLangBackendA:
         self._apply_post_ws_pass_fn = tvm_ffi.get_global_func(
             "laypipe.tilelang.apply_post_ws_schedule_pass"
         )
+        self._apply_filtration_shfl_fn = tvm_ffi.get_global_func(
+            "laypipe.tilelang.apply_filtration_shfl_pass"
+        )
         self._verify_swz_fn = tvm_ffi.get_global_func(
             "laypipe.tilelang.verify_swizzle_f2_equivalence"
         )
@@ -195,6 +198,24 @@ class TileLangBackendA:
         mod = post_pass(mod)
         return mod[sym]
 
+    def apply_filtration_shfl_pass(
+        self,
+        func: tvm.tirx.PrimFunc,
+        buffer_shfl_masks: dict,
+    ) -> tvm.tirx.PrimFunc:
+        """Stage 4 Stop 1c Lowering: inject zero-SMEM `tl::shfl_xor_sync` butterflies into TIR."""
+        if not buffer_shfl_masks:
+            return func
+        sym = "main"
+        if func.attrs and "global_symbol" in func.attrs:
+            sym = str(func.attrs["global_symbol"])
+        clean_masks = {str(k): [int(m) for m in v] for k, v in buffer_shfl_masks.items() if v}
+        if not clean_masks:
+            return func
+        mod = tvm.IRModule({sym: func})
+        mod = self._apply_filtration_shfl_fn(clean_masks)(mod)
+        return mod[sym]
+
     def compile_prim_func(
         self,
         func: tvm.tirx.PrimFunc,
@@ -203,6 +224,7 @@ class TileLangBackendA:
         variant: str,
         buffer_swizzle_b: Optional[dict] = None,
         buffer_scope_overrides: Optional[dict] = None,
+        buffer_shfl_masks: Optional[dict] = None,
         pipeline_num_stages: Optional[int] = None,
         enable_gemm_duality: Optional[bool] = None,
         enable_fast_subbyte_cast: bool = True,
@@ -212,13 +234,17 @@ class TileLangBackendA:
         extra_pass_configs: Optional[dict] = None,
     ) -> LoweredTileLangArtifact:
         """Deterministically transform a PrimFunc via C++ pass and compile via upstream TileLang."""
-        # On Hopper (WGMMA), operand B cannot reside in registers (SR illegal), so Algebraic
-        # GEMM Duality defaults to True. On Ampere (mma.sync, supports_mma_sr=True), native SR
-        # works without transposing C, so Duality defaults to False unless explicitly requested.
+        # On Hopper (WGMMA ISA: A in {Reg,SMEM}, B strictly SMEM-pinned), Reg-RHS is illegal so
+        # Algebraic GEMM Duality defaults to True. On Ampere A100 (mma.sync ISA: Reg x Reg -> Reg),
+        # DSL T.gemm(A_shared, B_frag, C) lowers directly to ldmatrix(A) + mma.sync(RR) without
+        # transposing C, so dsl_gemm_allows_reg_rhs=True and Duality defaults to False.
+        allows_reg_rhs = bool(
+            getattr(self.hw, "dsl_gemm_allows_reg_rhs", self.hw.supports_mma_sr)
+        )
         resolved_duality = (
             bool(enable_gemm_duality)
             if enable_gemm_duality is not None
-            else (not self.hw.supports_mma_sr)
+            else (not allows_reg_rhs)
         )
         # Preserve num_stages=1 (enables 1-stage cp.async overlap on Ampere/Hopper without doubling
         # SMEM); only strip num_stages (0) when explicitly requested via pipeline_stages <= 0.
@@ -269,6 +295,10 @@ class TileLangBackendA:
             ws_producer_reg=prod_reg,
             ws_consumer_reg=cons_reg,
         )
+
+        if buffer_shfl_masks:
+            func_after = self.apply_filtration_shfl_pass(func_after, buffer_shfl_masks)
+            tir_after = self.extract_tir_summary(func_after)
 
         if use_ws and plan.post_ws_schedule != "none":
             func_after = self.apply_post_ws_schedule(
@@ -332,6 +362,7 @@ class TileLangBackendA:
         """
         buf_swz: dict = {}
         buf_scopes: dict = {}
+        buf_shfl: dict = {}
         reloc_set = set(extracted_flow.relocatable_buffers)
 
         for eid, cs in plan.carriers.items():
@@ -342,6 +373,9 @@ class TileLangBackendA:
                 buf_scopes[bname] = cs.storage_scope
             if cs.storage_scope == "shared.dyn" and cs.common_swizzle[0] > 0:
                 buf_swz[bname] = int(cs.common_swizzle[0])
+            if cs.shfl_rounds > 0 and cs.shfl_bfly_masks:
+                buf_scopes[bname] = "local.fragment"
+                buf_shfl[bname] = [int(mask) for (_r, _l, mask) in cs.shfl_bfly_masks]
 
         return self.compile_prim_func(
             func,
@@ -349,6 +383,7 @@ class TileLangBackendA:
             variant=plan.plan_tag or "generic_joint_plan",
             buffer_swizzle_b=buf_swz,
             buffer_scope_overrides=buf_scopes,
+            buffer_shfl_masks=buf_shfl if buf_shfl else None,
             enable_gemm_duality=enable_gemm_duality,
             enable_fast_subbyte_cast=enable_fast_subbyte_cast,
             ws_producer_reg=ws_producer_reg,

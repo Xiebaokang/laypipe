@@ -1,6 +1,7 @@
 """First-class symmetric JointIR (TileFlowGraph, JointPlan, and generic TIR frontend extractor)."""
 
 from laypipe.ir.flow_graph import (
+    DualModeKind,
     FlowEdge,
     FlowNode,
     MutabilityKind,
@@ -20,10 +21,15 @@ from laypipe.ir.tir_extractor import (
     ExtractedTileFlow,
     extract_tile_flow_from_prim_func,
 )
+from laypipe.ir.triton_extractor import (
+    extract_tile_flow_from_triton,
+    extract_tile_flow_from_ttir,
+)
 
 __all__ = [
     "CarrierKind",
     "CarrierSpec",
+    "DualModeKind",
     "ExtractedTileFlow",
     "FlowEdge",
     "FlowNode",
@@ -36,4 +42,6 @@ __all__ = [
     "TensorBoundaryAttr",
     "TileFlowGraph",
     "extract_tile_flow_from_prim_func",
+    "extract_tile_flow_from_triton",
+    "extract_tile_flow_from_ttir",
 ]
