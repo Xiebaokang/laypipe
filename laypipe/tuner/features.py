@@ -252,7 +252,7 @@ def extract_joint_features(
     tile_area_log2 = math.log2(t_bm * t_bn) / 16.0 if (t_bm > 0 and t_bn > 0) else 0.0
 
     total_shfl_rounds = sum(int(cs.shfl_rounds) for cs in carriers)
-    t_mio, _ = compute_mio_and_short_sb_cost(fg, plan, report, active_regimes[0])
+    t_mio, _ = compute_mio_and_short_sb_cost(fg, plan, report, active_regimes[0], hw=hw)
     num_sms = hw.num_sms if hw is not None else 114
     wave_waste, _ = compute_wave_quantization_factor(
         plan.tile_shape, problem_shape, actual_cta, num_sms=num_sms

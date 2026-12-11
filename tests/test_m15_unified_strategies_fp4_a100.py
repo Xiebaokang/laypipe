@@ -85,6 +85,29 @@ class TestM15UnifiedStrategiesFp4A100(unittest.TestCase):
         self.assertEqual(dom_a[0], "reg")
         self.assertEqual(dom_a[1], "reg")
 
+        # Even when TileLang TIR tags T.gemm nodes as op_kind='wgmma', A100 MIO cost model must
+        # account for ldmatrix LDS traffic + 1.45x SHFL MIO contention (not Hopper 0-LDS WGMMA-SS).
+        from laypipe.schedule import UnifiedVerifier
+        from laypipe.tuner import AMPERE_SIX_HARDWARE_REGIMES, SIX_HARDWARE_REGIMES, compute_mio_and_short_sb_cost
+
+        fg_mio = TileFlowGraph("mio_wgmma_vs_a100")
+        fg_mio.add_node(FlowNode(0, "ld_a", "load"))
+        fg_mio.add_node(FlowNode(1, "gemm", "wgmma"))
+        fg_mio.add_edge(FlowEdge(0, 0, 1, operand_role="lhs", tile_bytes=8192, in_loop=True))
+        plan_mio = JointPlan(
+            "mio_check",
+            {0: NodeState(0, "load"), 1: NodeState(1, "wgmma")},
+            {0: CarrierSpec(0, "RingSMEM", "stop1a_s2r", 2, "shared.dyn", "cp_async_ring", shfl_rounds=1)},
+            num_warps=4,
+            topology="single_wg",
+            pipeline_stages=2,
+        )
+        rep_h = UnifiedVerifier(h100).verify(fg_mio, plan_mio)
+        rep_a = UnifiedVerifier(a100).verify(fg_mio, plan_mio)
+        mio_h, _ = compute_mio_and_short_sb_cost(fg_mio, plan_mio, rep_h, SIX_HARDWARE_REGIMES[0], hw=h100)
+        mio_a, _ = compute_mio_and_short_sb_cost(fg_mio, plan_mio, rep_a, AMPERE_SIX_HARDWARE_REGIMES[0], hw=a100)
+        self.assertGreater(mio_a, mio_h)
+
     # ------------------------------------------------------------------
     # 2. Strategy 1: All 3 Propagation Directions in One Composite Graph
     # ------------------------------------------------------------------

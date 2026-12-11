@@ -344,6 +344,7 @@ def compute_mio_and_short_sb_cost(
     plan: JointPlan,
     report: VerificationReport,
     regime: HardwareRegime,
+    hw: GpuHardwareSpec | None = None,
 ) -> tuple[float, float]:
     """E2/E3 calibrated unified MIO queue load & short_scoreboard dependency chain cost.
 
@@ -354,7 +355,12 @@ def compute_mio_and_short_sb_cost(
     Additionally, when active warps/SM are low (e.g. `num_warps <= 4` and `cta/SM <= 2`),
     back-to-back `SHFL` butterfly chains stall on `short_scoreboard`.
     """
-    has_wgmma = any(n.op_kind == "wgmma" for n in fg.nodes.values())
+    supports_wgmma = (
+        bool(hw.supports_wgmma)
+        if hw is not None
+        else (regime not in AMPERE_SIX_HARDWARE_REGIMES)
+    )
+    has_wgmma = supports_wgmma and any(n.op_kind == "wgmma" for n in fg.nodes.values())
     t_ldgsts = 0.0
     t_lds_sts = 0.0
     t_shfl = 0.0
@@ -586,7 +592,7 @@ def evaluate_plan_regimes(
     )
     has_wave_model = problem_shape is not None and len(problem_shape) >= 2 and len(plan.tile_shape) >= 2
     for ii, regime in zip(raw_ii, regimes):
-        t_mio, t_short_sb = compute_mio_and_short_sb_cost(fg, plan, report, regime)
+        t_mio, t_short_sb = compute_mio_and_short_sb_cost(fg, plan, report, regime, hw=hw)
         # Stage 3a unified max(·): HBM/TC/WG critical path vs MIO queue vs short_scoreboard!
         ii_phys = max(ii, t_mio, t_short_sb)
         if has_wave_model:
