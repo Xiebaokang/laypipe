@@ -224,19 +224,21 @@ class SymmetricScheduleConstructor:
         bundle = bpp_bundle or self.propagator.run(fg)
         topo_order = fg.topological_order()
 
-        # 1. Build per-conflict choice lists (keep all Pareto candidates so Pipeline can pick!)
+        # 1. Build per-conflict choice lists strictly from the 5D Pareto frontier so zero-cost
+        #    collapsed conflicts contribute exactly 1 layout decision (x1) to the Schedule Pool!
         conflict_edge_ids: list[int] = []
         conflict_choice_lists: list[list[StopCandidate]] = []
         for cres in bundle.conflict_results:
             conflict_edge_ids.append(cres.edge_id)
-            # Keep full pareto set plus best_d1 / best_d3 if distinct
-            seen_keys: set[tuple[str, str, str]] = set()
+            seen_keys: set[tuple[str, str, str, int]] = set()
             choices: list[StopCandidate] = []
-            for sc in (*cres.pareto_candidates, cres.best_d1, cres.best_d3):
+            source_cands = cres.pareto_candidates if cres.pareto_candidates else (cres.best_d1, cres.best_d3)
+            for sc in source_cands:
                 key = (
                     sc.stop_point,
                     sc.carrier_spec.storage_scope,
                     sc.repack_spec.variant if sc.repack_spec else "",
+                    int(sc.carrier_spec.shfl_rounds),
                 )
                 if key not in seen_keys:
                     seen_keys.add(key)

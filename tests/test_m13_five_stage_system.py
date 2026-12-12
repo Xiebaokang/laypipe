@@ -55,6 +55,7 @@ from laypipe.schedule import (
     DEFAULT_AMPERE_SPEC,
     DEFAULT_HOPPER_SPEC,
     ScheduleSpaceConfig,
+    SymmetricScheduleConstructor,
     UnifiedVerifier,
     get_hardware_spec,
 )
@@ -131,6 +132,17 @@ class TestM13FiveStageArchitecture(unittest.TestCase):
         self.assertEqual(domains.get("lhs"), "dual_mode")
         self.assertIn("copy_g2r_or_g2s", dual_kinds)
         self.assertIn("wgmma_a_rs_or_ss", dual_kinds)
+        # Real-tile ELL alignment: extracted anchor_layout MUST carry real warp dims & match hbm_map bits!
+        for n in fg.nodes.values():
+            self.assertIsNotNone(n.ell)
+            self.assertIsNotNone(n.anchor_layout)
+            self.assertEqual(n.anchor_layout.matrix, n.ell.matrix)
+            self.assertIn("warp", n.anchor_layout.in_dims)
+            if n.boundary_attr is not None and n.boundary_attr.hbm_map is not None:
+                self.assertEqual(
+                    len(n.boundary_attr.hbm_map.bit_strides_units),
+                    n.anchor_layout.matrix.num_rows,
+                )
 
     # ------------------------------------------------------------------
     # Stage 1 + Stage 2: Unified Conflict Cut-Set & Zero-Cost 5D Pareto Collapse
@@ -168,6 +180,18 @@ class TestM13FiveStageArchitecture(unittest.TestCase):
         self.assertEqual(len(b_r.conflict_results[0].pareto_candidates), 1)
         self.assertTrue(b_r.conflict_results[0].pareto_candidates[0].effective_cost_5d().is_zero())
         self.assertIn("law2_reg_rename", b_r.conflict_results[0].pareto_candidates[0].propagation_trace)
+        self.assertEqual(b_r.conflict_results[0].best_d1.stop_point, "paired_onchip")
+        self.assertEqual(b_r.conflict_results[0].best_d3.stop_point, "paired_onchip")
+        # End-to-end Schedule Pool invariant: zero-cost reg_rename MUST collapse to strictly 1 layout
+        # choice (`paired_onchip` ONLY, zero `stop0_cvt` leakage into SymmetricScheduleConstructor!).
+        ctor = SymmetricScheduleConstructor(hw=DEFAULT_HOPPER_SPEC)
+        pool_r = ctor.construct(
+            fg_r,
+            bpp_bundle=b_r,
+            config=ScheduleSpaceConfig(stage_depths=(1, 2), topologies=("single_wg",), num_warps=4),
+        )
+        pool_r_stops = {vp.plan.carriers[0].stop_point for vp in pool_r.legal_plans}
+        self.assertEqual(pool_r_stops, {"paired_onchip"})
 
         # 3. MMA contraction-axis P_K permutation (bits 0..4 = k):
         #    Stage 1 emits it uniformly; Stage 2 Law 3 resolves via paired on-chip contraction perm (0 cost)!
@@ -448,6 +472,12 @@ class TestM13FiveStageArchitecture(unittest.TestCase):
             out_idx=[3],
         )
         self.assertEqual(res_tl.stage0.frontend, "tilelang_tir")
+        # TileLang TIR extractor must also emit real-tile anchor_layout with real warp dimension!
+        for n in res_tl.stage0.graph.nodes.values():
+            self.assertIsNotNone(n.ell)
+            self.assertIsNotNone(n.anchor_layout)
+            self.assertEqual(n.anchor_layout.matrix, n.ell.matrix)
+            self.assertIn("warp", n.anchor_layout.in_dims)
         self.assertIsNotNone(res_tl.lowered_artifact)
         self.assertTrue(res_tl.lowered_artifact.tir_after.get("deterministic_lowered", False))
 

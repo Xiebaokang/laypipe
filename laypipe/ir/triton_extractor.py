@@ -14,7 +14,7 @@ from typing import Any, Mapping
 
 from laypipe.algebra import ExtendedLinearLayout, F2Matrix, HybridAddressMap, LinearLayout
 from laypipe.ir.flow_graph import FlowEdge, FlowNode, TensorBoundaryAttr, TileFlowGraph
-from laypipe.ir.tir_extractor import ExtractedTileFlow, _make_2d_ell, _make_2d_layout
+from laypipe.ir.tir_extractor import ExtractedTileFlow, _hbm_map_for_ell, _make_2d_ell
 
 _DTYPE_BITS: dict[str, int] = {
     "i1": 1,
@@ -113,7 +113,16 @@ def extract_tile_flow_from_ttir(
             op_id = next_op_id
             next_op_id += 1
             out_name = f"store_{op_id}"
-            hbm_map = HybridAddressMap.from_strides({"d0": 4, "d1": 4}, (16, 1), elem_bits=elem_bits)
+            st_ell_base = _make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits)
+            hbm_map = _hbm_map_for_ell(st_ell_base, {"elem_bits": elem_bits})
+            st_ell = ExtendedLinearLayout(
+                layout=st_ell_base.layout,
+                packing=st_ell_base.packing,
+                domain=st_ell_base.domain,
+                hbm_map=hbm_map,
+                swizzle_b=st_ell_base.swizzle_b,
+                tile_shape=st_ell_base.tile_shape,
+            )
             battr = TensorBoundaryAttr(
                 mutability="output_abi",
                 hbm_map=hbm_map,
@@ -127,9 +136,9 @@ def extract_tile_flow_from_ttir(
                     op_kind="store",
                     in_loop=in_loop,
                     loop_depth=loop_depth,
-                    anchor_layout=_make_2d_layout(transposed=False),
+                    anchor_layout=st_ell.layout,
                     boundary_attr=battr,
-                    ell=_make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits, hbm_map=hbm_map),
+                    ell=st_ell,
                 )
             )
             if src_ssa is not None:
@@ -171,7 +180,16 @@ def extract_tile_flow_from_ttir(
                 if mut not in ("static_weight", "dynamic_act", "output_abi"):
                     mut = "dynamic_act"
                 reuse_r = int(r_hints.get(load_name, 1024 if mut == "static_weight" else 1))
-                hbm_map = HybridAddressMap.from_strides({"d0": 4, "d1": 4}, (16, 1), elem_bits=elem_bits)
+                ld_ell_base = _make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits)
+                hbm_map = _hbm_map_for_ell(ld_ell_base, {"elem_bits": elem_bits})
+                ld_ell = ExtendedLinearLayout(
+                    layout=ld_ell_base.layout,
+                    packing=ld_ell_base.packing,
+                    domain=ld_ell_base.domain,
+                    hbm_map=hbm_map,
+                    swizzle_b=ld_ell_base.swizzle_b,
+                    tile_shape=ld_ell_base.tile_shape,
+                )
                 battr = TensorBoundaryAttr(
                     mutability=mut,  # type: ignore[arg-type]
                     hbm_map=hbm_map,
@@ -186,9 +204,9 @@ def extract_tile_flow_from_ttir(
                         op_kind="load",
                         in_loop=in_loop,
                         loop_depth=loop_depth,
-                        anchor_layout=_make_2d_layout(transposed=False),
+                        anchor_layout=ld_ell.layout,
                         boundary_attr=battr,
-                        ell=_make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits, hbm_map=hbm_map),
+                        ell=ld_ell,
                     )
                 )
                 ssa_state[lhs] = {
@@ -223,6 +241,7 @@ def extract_tile_flow_from_ttir(
                 next_op_id += 1
                 dot_kind = "wgmma" if supports_wgmma else "mma"
                 dot_name = f"dot_{op_id}"
+                dot_ell = _make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits)
                 fg.add_node(
                     FlowNode(
                         op_id=op_id,
@@ -230,9 +249,9 @@ def extract_tile_flow_from_ttir(
                         op_kind=dot_kind,  # type: ignore[arg-type]
                         in_loop=in_loop,
                         loop_depth=loop_depth,
-                        anchor_layout=_make_2d_layout(transposed=False),
+                        anchor_layout=dot_ell.layout,
                         contraction_dim="k",
-                        ell=_make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits),
+                        ell=dot_ell,
                     )
                 )
                 for idx_u, u in enumerate(uses[:2]):
@@ -314,7 +333,7 @@ def extract_tile_flow_from_ttir(
                             op_kind=pnode.op_kind,
                             in_loop=pnode.in_loop,
                             loop_depth=pnode.loop_depth,
-                            anchor_layout=_make_2d_layout(transposed=True),
+                            anchor_layout=p_ell.layout,
                             boundary_attr=pnode.boundary_attr,
                             allow_ldsm_trans=pnode.allow_ldsm_trans,
                             contraction_dim=pnode.contraction_dim,
@@ -328,6 +347,7 @@ def extract_tile_flow_from_ttir(
                 op_id = next_op_id
                 next_op_id += 1
                 node_name = f"{okind}_{lhs.lstrip('%')}"
+                op_ell = _make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits)
                 fg.add_node(
                     FlowNode(
                         op_id=op_id,
@@ -335,9 +355,9 @@ def extract_tile_flow_from_ttir(
                         op_kind=okind,  # type: ignore[arg-type]
                         in_loop=in_loop,
                         loop_depth=loop_depth,
-                        anchor_layout=_make_2d_layout(transposed=False),
+                        anchor_layout=op_ell.layout,
                         allow_ldsm_trans=allow_ldsm,
-                        ell=_make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits),
+                        ell=op_ell,
                     )
                 )
                 for u in uses:

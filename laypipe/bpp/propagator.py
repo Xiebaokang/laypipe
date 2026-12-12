@@ -988,8 +988,11 @@ class BoundedPermPropagator:
                 supports_tma=self.supports_tma,
                 enable_filtration_shfl=self.enable_filtration_shfl,
             )
-            best_d1 = min(all_cands, key=lambda c: (c.total_cost_d1, c.stop_point != "stop0_cvt"))
-            best_d3 = min(all_cands, key=lambda c: (c.total_cost_d3, c.stop_point != "stop0_cvt"))
+            # Select best_d1 / best_d3 strictly from the 5D Pareto frontier so pruned fallbacks
+            # (e.g. stop0_cvt when a 0-cost law2_reg_rename / load_warp_align exists) never leak back!
+            pick_pool = pareto if pareto else all_cands
+            best_d1 = min(pick_pool, key=lambda c: (c.total_cost_d1, c.stop_point != "stop0_cvt"))
+            best_d3 = min(pick_pool, key=lambda c: (c.total_cost_d3, c.stop_point != "stop0_cvt"))
             conflict_results.append(
                 BppConflictResult(
                     edge_id=conflict.edge_id,

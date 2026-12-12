@@ -28,20 +28,6 @@ class ExtractedTileFlow:
     raw_tir_flow: dict[str, Any]
 
 
-def _make_2d_layout(transposed: bool = False) -> LinearLayout:
-    """Canonical 16x16 (8-bit) representative tile LinearLayout for BPP conflict analysis."""
-    if not transposed:
-        mat = F2Matrix.identity(8)
-    else:
-        cols = [1 << ((c + 4) % 8) for c in range(8)]
-        mat = F2Matrix(8, cols)
-    return LinearLayout(
-        in_dims={"reg": 3, "lane": 5},
-        out_dims={"d0": 4, "d1": 4},
-        matrix=mat,
-    )
-
-
 def _make_2d_ell(
     tile_shape: tuple[int, ...],
     *,
@@ -67,19 +53,29 @@ def _make_2d_ell(
     )
 
 
-def _hbm_map_from_buf_info(binfo: dict[str, Any]) -> HybridAddressMap:
-    strides = [int(s) for s in binfo.get("strides", []) if int(s) > 0]
-    elem_bits = int(binfo.get("elem_bits", 16))
-    if len(strides) >= 2:
-        s0, s1 = strides[-2], strides[-1]
-        # Preserve non-power-of-2 outer strides (e.g. MoE stride=90); normalize pow2
-        # matrix-level row strides (e.g. 256) to canonical 16x16 tile-local stride (16, 1).
-        s0_is_pow2 = s0 > 0 and (s0 & (s0 - 1)) == 0
-        s1_is_pow2 = s1 > 0 and (s1 & (s1 - 1)) == 0
-        if s0_is_pow2 and s1_is_pow2 and s1 == 1:
-            return HybridAddressMap.from_strides({"d0": 4, "d1": 4}, (16, 1), elem_bits=elem_bits)
-        return HybridAddressMap.from_strides({"d0": 4, "d1": 4}, (s0, s1), elem_bits=elem_bits)
-    return HybridAddressMap.from_strides({"d0": 4, "d1": 4}, (16, 1), elem_bits=elem_bits)
+def _hbm_map_for_ell(
+    ell: ExtendedLinearLayout,
+    binfo: dict[str, Any] | None = None,
+) -> HybridAddressMap:
+    """Construct a tile-matched HybridAddressMap aligned 1-to-1 with `ell.layout.out_dims`."""
+    out_dims = dict(ell.layout.out_dims)
+    elem_bits = int(binfo.get("elem_bits", ell.elem_bits)) if binfo else ell.elem_bits
+    dim_items = list(out_dims.items())
+    if len(dim_items) >= 2:
+        # `ExtendedLinearLayout.from_tile_2d` orders out_dims as {"d1": c_bits, "d0": r_bits}
+        # with d1 as innermost stride-1 contiguous dim and d0 as outer row dim.
+        inner_bits = dim_items[0][1]
+        default_outer_stride = 1 << inner_bits
+        strides = [int(s) for s in (binfo or {}).get("strides", []) if int(s) > 0]
+        if len(strides) >= 2:
+            s0, s1 = strides[-2], strides[-1]
+            s0_is_pow2 = s0 > 0 and (s0 & (s0 - 1)) == 0
+            s1_is_pow2 = s1 > 0 and (s1 & (s1 - 1)) == 0
+            if s0_is_pow2 and s1_is_pow2 and s1 == 1:
+                return HybridAddressMap.from_strides(out_dims, (1, default_outer_stride), elem_bits=elem_bits)
+            return HybridAddressMap.from_strides(out_dims, (s1, s0), elem_bits=elem_bits)
+        return HybridAddressMap.from_strides(out_dims, (1, default_outer_stride), elem_bits=elem_bits)
+    return HybridAddressMap.from_strides(out_dims, (1,) * len(dim_items), elem_bits=elem_bits)
 
 
 def extract_tile_flow_from_prim_func(
@@ -138,23 +134,32 @@ def extract_tile_flow_from_prim_func(
             mut = "dynamic_act"
         reuse_r = int(r_hints.get(gname, 1024 if mut == "static_weight" else 1))
         full_shape = tuple(int(d) for d in binfo.get("shape", []) if int(d) > 0)
+        elem_bits = int(binfo.get("elem_bits", 16))
+        ell_base = _make_2d_ell(
+            tile_shape,
+            num_warps=num_warps,
+            elem_bits=elem_bits,
+            transposed=False,
+        )
+        hbm_map = _hbm_map_for_ell(ell_base, binfo)
+        ell_load = ExtendedLinearLayout(
+            layout=ell_base.layout,
+            packing=ell_base.packing,
+            domain=ell_base.domain,
+            hbm_map=hbm_map,
+            swizzle_b=ell_base.swizzle_b,
+            tile_shape=ell_base.tile_shape,
+        )
         battr = TensorBoundaryAttr(
             mutability=mut,  # type: ignore[arg-type]
-            hbm_map=_hbm_map_from_buf_info(binfo),
-            elem_bits=int(binfo.get("elem_bits", 16)),
+            hbm_map=hbm_map,
+            elem_bits=elem_bits,
             reuse_count_r=reuse_r,
             tile_shape=tile_shape,
             full_shape=full_shape,
         )
         op_id = next_op_id
         next_op_id += 1
-        ell_load = _make_2d_ell(
-            tile_shape,
-            num_warps=num_warps,
-            elem_bits=int(binfo.get("elem_bits", 16)),
-            transposed=False,
-            hbm_map=battr.hbm_map,
-        )
         fg.add_node(
             FlowNode(
                 op_id=op_id,
@@ -162,7 +167,7 @@ def extract_tile_flow_from_prim_func(
                 op_kind="load",
                 in_loop=in_loop,
                 loop_depth=max(1, loop_depth) if in_loop else 0,
-                anchor_layout=_make_2d_layout(transposed=False),
+                anchor_layout=ell_load.layout,
                 boundary_attr=battr,
                 ell=ell_load,
             )
@@ -198,13 +203,32 @@ def extract_tile_flow_from_prim_func(
         out_name = str(outputs[0]) if outputs else str(rop["name"])
         out_info = buffers.get(out_name, {"elem_bits": 16, "shape": [], "strides": [16, 1]})
 
+        out_shape = tuple(int(d) for d in out_info.get("shape", []) if int(d) > 0)
+        out_elem_bits = int(out_info.get("elem_bits", 16))
+        node_ell_base = _make_2d_ell(
+            out_shape,
+            num_warps=num_warps,
+            elem_bits=out_elem_bits,
+            transposed=False,
+        )
         battr_node = None
+        node_hbm: HybridAddressMap | None = None
         if kind == "store":
+            node_hbm = _hbm_map_for_ell(node_ell_base, out_info)
             battr_node = TensorBoundaryAttr(
                 mutability="output_abi",
-                hbm_map=_hbm_map_from_buf_info(out_info),
-                elem_bits=int(out_info.get("elem_bits", 16)),
+                hbm_map=node_hbm,
+                elem_bits=out_elem_bits,
+                tile_shape=out_shape,
             )
+        node_ell = ExtendedLinearLayout(
+            layout=node_ell_base.layout,
+            packing=node_ell_base.packing,
+            domain=node_ell_base.domain,
+            hbm_map=node_hbm,
+            swizzle_b=node_ell_base.swizzle_b,
+            tile_shape=node_ell_base.tile_shape,
+        )
 
         # Allow LDSM.T automatically on 16-bit BF16/FP16 transposed reads when target supports LDSM.T
         first_in_bits = int(
@@ -214,13 +238,13 @@ def extract_tile_flow_from_prim_func(
         allow_ldsm_t = any_transposed and (first_in_bits == 16) and supports_ldsm_t
 
         # Mark ONLY the specific transposed input producer's layout as transposed relative
-        # to this consumer's canonical (i, j) tile layout (so aligned sibling inputs have 0 conflict!).
+        # to this consumer's canonical (i, j) real-tile ELL layout (so aligned sibling inputs have 0 conflict!).
         for tb in transposed_bufs_in_op:
             if tb in buf_producer:
                 prod_id, _ = buf_producer[tb]
                 pnode = fg.nodes[prod_id]
                 p_ell = pnode.ell.with_transpose() if pnode.ell is not None else _make_2d_ell(
-                    (16, 16), num_warps=num_warps, elem_bits=first_in_bits, transposed=True
+                    out_shape, num_warps=num_warps, elem_bits=first_in_bits, transposed=True
                 )
                 fg.nodes[prod_id] = FlowNode(
                     op_id=pnode.op_id,
@@ -228,7 +252,7 @@ def extract_tile_flow_from_prim_func(
                     op_kind=pnode.op_kind,
                     in_loop=pnode.in_loop,
                     loop_depth=pnode.loop_depth,
-                    anchor_layout=_make_2d_layout(transposed=True),
+                    anchor_layout=p_ell.layout,
                     boundary_attr=pnode.boundary_attr,
                     allow_ldsm_trans=pnode.allow_ldsm_trans,
                     contraction_dim=pnode.contraction_dim,
@@ -239,14 +263,6 @@ def extract_tile_flow_from_prim_func(
                     ell=p_ell,
                 )
 
-        out_shape = tuple(int(d) for d in out_info.get("shape", []) if int(d) > 0)
-        node_ell = _make_2d_ell(
-            out_shape,
-            num_warps=num_warps,
-            elem_bits=int(out_info.get("elem_bits", 16)),
-            transposed=False,
-            hbm_map=battr_node.hbm_map if battr_node is not None else None,
-        )
         op_id = next_op_id
         next_op_id += 1
         fg.add_node(
@@ -256,7 +272,7 @@ def extract_tile_flow_from_prim_func(
                 op_kind=kind,  # type: ignore[arg-type]
                 in_loop=in_loop,
                 loop_depth=max(1, loop_depth) if in_loop else 0,
-                anchor_layout=_make_2d_layout(transposed=False),
+                anchor_layout=node_ell.layout,
                 boundary_attr=battr_node,
                 allow_ldsm_trans=allow_ldsm_t,
                 contraction_dim="k" if kind in ("wgmma", "mma") else None,
@@ -283,7 +299,7 @@ def extract_tile_flow_from_prim_func(
                 # RS -> SS (`shared.dyn`) to unlock Hopper TMA + RingSMEM + Warp Specialization!
                 is_reloc = (
                     (
-                        src_kind in ("elem", "cast", "reduce", "lop3_dequant")
+                        src_kind in ("elem", "cast", "reduce", "lop3_dequant", "fp4_dequant")
                         or (src_kind == "load" and binfo.get("scope") == "local.fragment")
                     )
                     and kind in ("wgmma", "mma")
@@ -294,7 +310,7 @@ def extract_tile_flow_from_prim_func(
                 # Implicit direct global read inside compute loop (e.g., G2R StopAtLoad / zero-SMEM Scale)
                 if bname not in direct_global_load_op:
                     direct_global_load_op[bname] = _add_load_node_for_global(
-                        bname, in_loop=in_loop, loop_depth=loop_depth
+                        bname, in_loop=in_loop, loop_depth=loop_depth, tile_shape=out_shape
                     )
                 src_op_id = direct_global_load_op[bname]
                 is_reloc = False
