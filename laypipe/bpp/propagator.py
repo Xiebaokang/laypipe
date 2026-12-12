@@ -192,6 +192,7 @@ def _solve_in_place_smem_bridge(
 def _solve_cross_tier_load_boundary(
     fg: TileFlowGraph,
     load_node: FlowNode,
+    cur_edge: FlowEdge,
     conflict: ConflictEdge,
     dst_node: FlowNode,
     m_src: LinearLayout,
@@ -206,6 +207,7 @@ def _solve_cross_tier_load_boundary(
     hw: Any,
     enable_filtration_shfl: bool,
     trace: tuple[str, ...],
+    is_sibling_branch: bool = False,
 ) -> list[StopCandidate]:
     """Unified Law 1 (T = R * W) + Law 2 (Filtration Factorization) solver at ANY Load boundary.
 
@@ -233,6 +235,8 @@ def _solve_cross_tier_load_boundary(
                         sync_protocol="none",
                         store_vec_bytes=store_vec,
                         materialized_copy_mode="g2r",
+                        target_op_id=load_node.op_id,
+                        target_edge_id=cur_edge.edge_id,
                     ),
                     repack_spec=None,
                     comm_cost_cyc=0.0,
@@ -258,6 +262,29 @@ def _solve_cross_tier_load_boundary(
     reg_cols = m_dst.in_dims.get("reg", 0)
     lane_cols = m_dst.in_dims.get("lane", 5)
 
+    # Localize branch-specific properties when Direction 3 crosses onto a sibling branch
+    # so we never leak the origin branch's loop depth, G2R cp.async baseline, or S2R/LDSM hints!
+    local_loop_mult = (
+        (20.0 * max(1, load_node.loop_depth) if (load_node.in_loop and cur_edge.in_loop) else 1.0)
+        if is_sibling_branch
+        else loop_mult
+    )
+    local_dst_node = fg.nodes[cur_edge.dst_op] if is_sibling_branch else dst_node
+    local_allow_ldsm = bool(local_dst_node.allow_ldsm_trans)
+    if is_sibling_branch:
+        local_g2r_base = (
+            HierarchicalCopyAnalyzer.analyze_g2r_hybrid(
+                m_src.matrix,
+                hbm_orig,
+                reg_cols=m_src.in_dims.get("reg", 0),
+                lane_cols=m_src.in_dims.get("lane", 5),
+            )
+            if len(hbm_orig.bit_strides_units) == m_src.matrix.num_rows
+            else None
+        )
+    else:
+        local_g2r_base = g2r_base
+
     # --- Law 1a: HBM -> SMEM(S) -> Reg(R) (universal T = R * W, works for ANY non-transpose T!) ---
     if hbm_orig.is_power_of_two_f2():
         a_smem = hbm_orig.to_f2_matrix()
@@ -268,7 +295,13 @@ def _solve_cross_tier_load_boundary(
                 elem_bits=elem_bits,
                 supports_tma=supports_tma,
             )
-            s2r_target = dst_node.s2r_layout or m_dst
+            use_dst_s2r = (
+                (not is_sibling_branch)
+                and dst_node.s2r_layout is not None
+                and dst_node.s2r_layout.matrix.num_rows == num_bits
+            )
+            s2r_target = dst_node.s2r_layout if use_dst_s2r else m_dst
+            assert s2r_target is not None
             phi_s2r = a_smem @ s2r_target.matrix
             sw_params, _, _ = HierarchicalCopyAnalyzer.synthesize_common_swizzle(
                 [
@@ -277,7 +310,7 @@ def _solve_cross_tier_load_boundary(
                         reg_cols=s2r_target.in_dims.get("reg", reg_cols),
                         lane_cols=s2r_target.in_dims.get("lane", lane_cols),
                         elem_bits=elem_bits,
-                        allow_ldsm_trans=dst_node.allow_ldsm_trans,
+                        allow_ldsm_trans=local_allow_ldsm,
                     )
                 ],
                 num_bits=num_bits,
@@ -290,13 +323,13 @@ def _solve_cross_tier_load_boundary(
                 reg_cols=s2r_target.in_dims.get("reg", reg_cols),
                 lane_cols=s2r_target.in_dims.get("lane", lane_cols),
                 elem_bits=elem_bits,
-                allow_ldsm_trans=dst_node.allow_ldsm_trans,
+                allow_ldsm_trans=local_allow_ldsm,
             )
             cost_d1 = (
                 HierarchicalCopyAnalyzer.smem_absorption_marginal_cost(
                     s2r_rep, depth_d=1, fix_toll_cyc=fix_smem_toll_cyc
                 )
-                * loop_mult
+                * local_loop_mult
                 * traffic
                 + store_pen
             )
@@ -304,13 +337,13 @@ def _solve_cross_tier_load_boundary(
                 HierarchicalCopyAnalyzer.smem_absorption_marginal_cost(
                     s2r_rep, depth_d=3, fix_toll_cyc=fix_smem_toll_cyc
                 )
-                * loop_mult
+                * local_loop_mult
                 * traffic
                 + store_pen
             )
             async_ring_proto = "merged_ring_mbarrier" if supports_tma else "cp_async_ring"
             uses_ldsm_t = bool(
-                dst_node.allow_ldsm_trans and "ldmatrix" in s2r_rep.selected_inst.lower()
+                local_allow_ldsm and "ldmatrix" in s2r_rep.selected_inst.lower()
             )
             out.append(
                 StopCandidate(
@@ -327,10 +360,12 @@ def _solve_cross_tier_load_boundary(
                         store_vec_bytes=store_vec,
                         uses_ldsm_trans=uses_ldsm_t,
                         materialized_copy_mode="g2s_swizzle_ldsm" if uses_ldsm_t else "g2s_swizzle",
+                        target_op_id=load_node.op_id,
+                        target_edge_id=cur_edge.edge_id,
                     ),
                     repack_spec=None,
                     comm_cost_cyc=0.0,
-                    mem_cost_cyc=s2r_rep.downgrade_cost_cyc * loop_mult * traffic,
+                    mem_cost_cyc=s2r_rep.downgrade_cost_cyc * local_loop_mult * traffic,
                     store_closure_penalty_cyc=store_pen,
                     repack_amortized_cyc=0.0,
                     total_cost_d1=cost_d1,
@@ -354,11 +389,11 @@ def _solve_cross_tier_load_boundary(
     )
     abs_mem_cyc = g2r_dst.downgrade_cost_cyc + (120.0 if g2r_dst.breaks_subbyte else 0.0)
     async_loss_d3 = (
-        (90.0 * loop_mult * traffic)
-        if (g2r_base is not None and g2r_base.can_cp_async and not g2r_dst.can_cp_async)
+        (90.0 * local_loop_mult * traffic)
+        if (local_g2r_base is not None and local_g2r_base.can_cp_async and not g2r_dst.can_cp_async)
         else 0.0
     )
-    mem_cost = abs_mem_cyc * loop_mult * traffic
+    mem_cost = abs_mem_cyc * local_loop_mult * traffic
     c_d1 = mem_cost + store_pen
     c_d3 = mem_cost + async_loss_d3 + store_pen
     is_zero_g2r = (
@@ -382,6 +417,8 @@ def _solve_cross_tier_load_boundary(
                 absorption=g2r_dst,
                 store_vec_bytes=store_vec,
                 materialized_copy_mode="g2r",
+                target_op_id=load_node.op_id,
+                target_edge_id=cur_edge.edge_id,
             ),
             repack_spec=None,
             comm_cost_cyc=0.0,
@@ -403,7 +440,9 @@ def _solve_cross_tier_load_boundary(
 
     # --- Law 2: Filtration Factorization T = T_intra_warp * T_coarse (Copy + Warp-SHFL, 0B SMEM) ---
     if enable_filtration_shfl and m_src.in_dims == m_dst.in_dims:
-        arch_cap = _max_shfl_rounds_for_graph(fg, hw, is_epilogue=(not conflict.in_loop))
+        arch_cap = _max_shfl_rounds_for_graph(
+            fg, hw, is_epilogue=(not (load_node.in_loop and cur_edge.in_loop) if is_sibling_branch else (not conflict.in_loop))
+        )
         fres = FiltrationFactorizer.factorize_layouts(
             m_src,
             m_dst,
@@ -418,11 +457,11 @@ def _solve_cross_tier_load_boundary(
                 reg_cols=reg_cols,
                 lane_cols=lane_cols,
             )
-            shfl_d1 = (18.0 * fres.shfl_rounds) * loop_mult * traffic
-            shfl_d3 = (36.0 * fres.shfl_rounds) * loop_mult * traffic
-            mid_mem = g2r_mid.downgrade_cost_cyc * loop_mult * traffic
+            shfl_d1 = (18.0 * fres.shfl_rounds) * local_loop_mult * traffic
+            shfl_d3 = (36.0 * fres.shfl_rounds) * local_loop_mult * traffic
+            mid_mem = g2r_mid.downgrade_cost_cyc * local_loop_mult * traffic
             if g2r_mid.breaks_subbyte:
-                mid_mem += 120.0 * loop_mult * traffic
+                mid_mem += 120.0 * local_loop_mult * traffic
             out.append(
                 StopCandidate(
                     stop_point="stop1c_filtration_shfl",
@@ -440,6 +479,8 @@ def _solve_cross_tier_load_boundary(
                         filtration_m_mid=fres.m_mid,
                         filtration_p_prop=fres.p_prop,
                         materialized_copy_mode="g2r_coarse_plus_shfl",
+                        target_op_id=load_node.op_id,
+                        target_edge_id=cur_edge.edge_id,
                     ),
                     repack_spec=None,
                     comm_cost_cyc=shfl_d1,
@@ -466,7 +507,13 @@ def _solve_cross_tier_load_boundary(
 
     # --- Law 1-HBM: Static Boundary Rewrite S_HBM (STRICTLY gated on static_weight!) ---
     if battr.mutability == "static_weight":
-        if dst_node.ldmatrix_layout is not None:
+        use_dst_ldm = (
+            (not is_sibling_branch)
+            and dst_node.ldmatrix_layout is not None
+            and dst_node.ldmatrix_layout.matrix.num_rows == m_dst.matrix.num_rows
+        )
+        if use_dst_ldm:
+            assert dst_node.ldmatrix_layout is not None
             a_new = derive_ldmatrix_repack_matrix(dst_node.ldmatrix_layout.matrix, m_dst.matrix)
             g2s_packed = HierarchicalCopyAnalyzer.analyze_g2s(
                 F2Matrix.identity(a_new.num_rows),
@@ -489,7 +536,7 @@ def _solve_cross_tier_load_boundary(
                 reuse_count_r=battr.reuse_count_r,
                 variant="marlin_4bit" if elem_bits == 4 else "ldmatrix_packed",
             )
-            mem_c = (g2s_packed.downgrade_cost_cyc + s2r_packed.downgrade_cost_cyc) * loop_mult
+            mem_c = (g2s_packed.downgrade_cost_cyc + s2r_packed.downgrade_cost_cyc) * local_loop_mult
             tot = mem_c + store_pen
             out.append(
                 StopCandidate(
@@ -504,6 +551,8 @@ def _solve_cross_tier_load_boundary(
                         absorption=s2r_packed,
                         repack_matrix_a=a_new,
                         store_vec_bytes=store_vec,
+                        target_op_id=load_node.op_id,
+                        target_edge_id=cur_edge.edge_id,
                     ),
                     repack_spec=repack,
                     comm_cost_cyc=0.0,
@@ -535,7 +584,7 @@ def _solve_cross_tier_load_boundary(
                 reuse_count_r=battr.reuse_count_r,
                 variant="packed",
             )
-            packed_mem = g2r_packed.downgrade_cost_cyc * loop_mult * traffic
+            packed_mem = g2r_packed.downgrade_cost_cyc * local_loop_mult * traffic
             tot_p = packed_mem + store_pen
             out.append(
                 StopCandidate(
@@ -551,6 +600,8 @@ def _solve_cross_tier_load_boundary(
                         repack_matrix_a=a_packed,
                         repack_hbm_map=hbm_packed,
                         store_vec_bytes=store_vec,
+                        target_op_id=load_node.op_id,
+                        target_edge_id=cur_edge.edge_id,
                     ),
                     repack_spec=repack_packed,
                     comm_cost_cyc=0.0,
@@ -578,7 +629,7 @@ def _solve_cross_tier_load_boundary(
                     reuse_count_r=battr.reuse_count_r,
                     variant="vector",
                 )
-                vec_mem = packed_mem + 2.0 * loop_mult * traffic
+                vec_mem = packed_mem + 2.0 * local_loop_mult * traffic
                 tot_v = vec_mem + store_pen
                 out.append(
                     StopCandidate(
@@ -594,6 +645,8 @@ def _solve_cross_tier_load_boundary(
                             repack_matrix_a=a_packed,
                             repack_hbm_map=hbm_packed,
                             store_vec_bytes=store_vec,
+                            target_op_id=load_node.op_id,
+                            target_edge_id=cur_edge.edge_id,
                         ),
                         repack_spec=repack_vec,
                         comm_cost_cyc=0.0,
@@ -614,6 +667,7 @@ def _solve_cross_tier_load_boundary(
 def _solve_cross_tier_store_boundary(
     fg: TileFlowGraph,
     store_node: FlowNode,
+    cur_edge: FlowEdge,
     conflict: ConflictEdge,
     *,
     base_hbm_cost: float,
@@ -668,6 +722,8 @@ def _solve_cross_tier_store_boundary(
                     filtration_m_mid=f_st.m_mid,
                     filtration_p_prop=f_st.p_prop,
                     materialized_copy_mode="prestore_shfl_stg128",
+                    target_op_id=store_node.op_id,
+                    target_edge_id=cur_edge.edge_id,
                 ),
                 repack_spec=None,
                 comm_cost_cyc=epi_shfl_cyc,
@@ -807,10 +863,12 @@ def propagate_and_absorb(
 
             # --- Law 1 + Law 2: Cross-Tier Memory Boundary (Load / Store) ---
             if trait.is_tier_boundary and op.op_kind == "load" and direction == "upstream":
+                is_sib = any("sibling_turn" in step for step in trace)
                 plans.extend(
                     _solve_cross_tier_load_boundary(
                         fg,
                         op,
+                        cur_edge,
                         conflict,
                         dst0,
                         m_s,
@@ -824,6 +882,7 @@ def propagate_and_absorb(
                         hw=hw,
                         enable_filtration_shfl=enable_filtration_shfl,
                         trace=trace,
+                        is_sibling_branch=is_sib,
                     )
                 )
                 continue
@@ -834,6 +893,7 @@ def propagate_and_absorb(
                         _solve_cross_tier_store_boundary(
                             fg,
                             op,
+                            cur_edge,
                             conflict,
                             base_hbm_cost=base_hbm_cost,
                             hw=hw,

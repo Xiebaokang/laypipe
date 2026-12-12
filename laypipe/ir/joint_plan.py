@@ -66,6 +66,10 @@ class CarrierSpec:
     filtration_p_prop: F2Matrix | None = None
     uses_ldsm_trans: bool = False
     materialized_copy_mode: str = "auto"
+    # Optional target boundary identity when Direction 2/3 propagates absorption
+    # onto a non-origin op/edge (e.g., cross-branch sibling Load or downstream Store).
+    target_op_id: int | None = None
+    target_edge_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +143,14 @@ class JointPlan:
                             "shfl_m": [list(x) for x in cs.shfl_bfly_masks],
                         }
                         if cs.shfl_rounds > 0
+                        else {}
+                    ),
+                    **(
+                        {
+                            "target_op": cs.target_op_id,
+                            "target_edge": cs.target_edge_id,
+                        }
+                        if (cs.target_op_id is not None or cs.target_edge_id is not None)
                         else {}
                     ),
                 }

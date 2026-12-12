@@ -444,6 +444,147 @@ class TestM15UnifiedStrategiesFp4A100(unittest.TestCase):
         self.assertEqual((C_ss - C_ref).abs().max().item(), 0.0)
         self.assertEqual((C_rs - C_ref).abs().max().item(), 0.0)
 
+    # ------------------------------------------------------------------
+    # 5. Direction 3 Boundary Fixes: Sibling Identity in Stage 3 + Local Context Isolation
+    # ------------------------------------------------------------------
+    def test_05_direction3_sibling_identity_stage3_and_context_isolation(self) -> None:
+        from laypipe.schedule.ws_constructor import ScheduleSpaceConfig, SymmetricScheduleConstructor
+
+        # 5a. Gated Elem (X_load --e0(16KB)--> gate_mul <--e1(32KB)-- G_load):
+        #     Both X_load (Dir 1) and G_load (Dir 3 sibling turnaround) produce distinct
+        #     Pareto candidates that survive Stage 3 dedup, get distinct fingerprints, and
+        #     materialize CarrierSpec onto the actual target edge (e0 vs e1)!
+        dims = {"c": 4, "r": 4}
+        m_id = LinearLayout({"reg": 3, "lane": 5}, dims, F2Matrix.identity(8))
+        m_tr = LinearLayout(
+            {"reg": 3, "lane": 5},
+            dims,
+            F2Matrix.from_col_bits(8, [[4], [5], [6], [7], [0], [1], [2], [3]]),
+        )
+        # X_load: row-major (1,16), G_load: col-major (16,1) so G_load matches m_tr while
+        # pushing m_id onto G_load preserves 128b vs SMEM with asymmetric d1/d3 tradeoffs!
+        hbm_row = HybridAddressMap.from_strides(dims, [1, 16], elem_bits=16)
+        hbm_col = HybridAddressMap.from_strides(dims, [16, 1], elem_bits=16)
+
+        fg_gate = TileFlowGraph("dir3_gated_stage3_identity")
+        fg_gate.add_node(
+            FlowNode(
+                0,
+                "X_load",
+                "load",
+                anchor_layout=m_id,
+                boundary_attr=TensorBoundaryAttr("dynamic_act", hbm_map=hbm_row, elem_bits=16, traffic_fraction=1.0),
+            )
+        )
+        fg_gate.add_node(
+            FlowNode(
+                1,
+                "G_load",
+                "load",
+                anchor_layout=m_tr,
+                boundary_attr=TensorBoundaryAttr("dynamic_act", hbm_map=hbm_col, elem_bits=16, traffic_fraction=1.0),
+            )
+        )
+        fg_gate.add_node(FlowNode(2, "gate_mul", "elem", anchor_layout=m_tr, allow_ldsm_trans=True))
+        fg_gate.add_edge(FlowEdge(0, 0, 2, operand_role="lhs", tile_bytes=16384))
+        fg_gate.add_edge(FlowEdge(1, 1, 2, operand_role="gate", tile_bytes=32768))
+
+        ctor = SymmetricScheduleConstructor(hw=DEFAULT_HOPPER_SPEC)
+        cfg = ScheduleSpaceConfig(
+            stage_depths=(1, 3),
+            topologies=("single_wg",),
+            num_warps=4,
+            allow_relocatable_toggle=False,
+        )
+        pool = ctor.construct(fg_gate, config=cfg)
+        self.assertGreater(len(pool.legal_plans), 0)
+
+        # Must contain BOTH origin-branch (e0 -> X_load) AND sibling-redirected (e0->e1 -> G_load)
+        # even when both share the exact same stop_point ("stop1a_s2r") and scope ("shared.dyn")!
+        orig_plans = [
+            vp for vp in pool.legal_plans
+            if vp.plan.carriers[0].target_op_id == 0 and vp.plan.carriers[0].stop_point == "stop1a_s2r"
+        ]
+        sib_plans = [
+            vp for vp in pool.legal_plans
+            if vp.plan.carriers[1].target_op_id == 1
+            and vp.plan.carriers[1].target_edge_id == 1
+            and vp.plan.carriers[1].stop_point == "stop1a_s2r"
+        ]
+        self.assertGreater(len(orig_plans), 0, "Expected Stage 3 stop1a_s2r plans absorbing on origin X_load (e0)")
+        self.assertGreater(len(sib_plans), 0, "Expected Stage 3 stop1a_s2r plans redirected to sibling G_load (e1)")
+
+        # Check distinct fingerprints, sibling tag format e0->e1, and exact SMEM tile_bytes accounting (d=1):
+        # At d=1, origin e0 RingSMEM(16KB) + default e1 RegDirect(0B) = 16KB,
+        # whereas sibling redirect e0 RegDirect(0B) + e1 RingSMEM(32KB) = 32KB!
+        self.assertTrue(any("e0->e1:" in vp.plan.plan_tag for vp in sib_plans))
+        orig_fps = {vp.plan.fingerprint("sm_90a") for vp in orig_plans}
+        sib_fps = {vp.plan.fingerprint("sm_90a") for vp in sib_plans}
+        self.assertEqual(orig_fps & sib_fps, set(), "Origin and sibling plans must have distinct fingerprints")
+        orig_d1 = [vp for vp in orig_plans if vp.plan.pipeline_stages == 1]
+        sib_d1 = [vp for vp in sib_plans if vp.plan.pipeline_stages == 1]
+        self.assertEqual(orig_d1[0].report.total_smem_bytes, 16384)
+        self.assertEqual(sib_d1[0].report.total_smem_bytes, 32768)
+
+        # 5b. Cross-shape MMA P_K sibling turnaround with 8-bit dst0.s2r_layout / ldmatrix_layout
+        #     and 9-bit loop-invariant sibling V_load (origin is compute op -> orig g2r_base is None):
+        #     Must NOT crash on 9x9 @ 8x8, must use V_load's own cp.async baseline & in_loop=False!
+        a_dims = {"k": 4, "m": 4}  # 8-bit
+        b_dims = {"k": 4, "n": 5}  # 9-bit
+        m_a_id = LinearLayout({"reg": 3, "lane": 5}, a_dims, F2Matrix.identity(8))
+        m_a_pk = LinearLayout(
+            {"reg": 3, "lane": 5},
+            a_dims,
+            F2Matrix.from_col_bits(8, [[3], [1], [2], [0], [4], [5], [6], [7]]),
+        )
+        m_b_id = LinearLayout({"reg": 4, "lane": 5}, b_dims, F2Matrix.identity(9))
+        hbm_v = HybridAddressMap.from_strides(b_dims, [1, 16], elem_bits=16)
+
+        fg_xshape = TileFlowGraph("dir3_xshape_mma_context_isolation")
+        # Origin producer is chained WGMMA1 (in_loop=True), so origin g2r_base is None!
+        fg_xshape.add_node(FlowNode(0, "P_wgmma", "wgmma", in_loop=True, loop_depth=1, anchor_layout=m_a_pk))
+        # Sibling V_load is 9-bit static_weight outside the loop (in_loop=False -> local_loop_mult=1.0)!
+        fg_xshape.add_node(
+            FlowNode(
+                1,
+                "V_load",
+                "load",
+                in_loop=False,
+                loop_depth=0,
+                anchor_layout=m_b_id,
+                boundary_attr=TensorBoundaryAttr("static_weight", hbm_map=hbm_v, elem_bits=16, reuse_count_r=32),
+            )
+        )
+        # Consumer WGMMA has 8-bit s2r_layout & ldmatrix_layout from operand A!
+        fg_xshape.add_node(
+            FlowNode(
+                2,
+                "wgmma_pv",
+                "wgmma",
+                in_loop=True,
+                loop_depth=1,
+                anchor_layout=m_a_id,
+                s2r_layout=m_a_id,
+                ldmatrix_layout=m_a_id,
+                contraction_dim="k",
+            )
+        )
+        fg_xshape.add_edge(FlowEdge(0, 0, 2, operand_role="lhs", in_loop=True, tile_bytes=8192))
+        fg_xshape.add_edge(FlowEdge(1, 1, 2, operand_role="rhs", in_loop=False, tile_bytes=16384))
+
+        b_x = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg_xshape)
+        cr_x = [r for r in b_x.conflict_results if r.edge_id == 0][0]
+        v_smem_cands = [c for c in cr_x.candidates if c.stop_point == "stop1a_s2r" and c.carrier_spec.target_op_id == 1]
+        v_g2r_cands = [c for c in cr_x.candidates if c.stop_point == "stop1b_g2r" and c.carrier_spec.target_op_id == 1]
+        v_prepack_cands = [c for c in cr_x.candidates if c.stop_point == "stop2_prepack_hbm" and c.carrier_spec.target_op_id == 1]
+        self.assertGreater(len(v_smem_cands), 0, "Cross-shape 9-bit V_load Law1a SMEM must succeed without 9x9@8x8 crash")
+        self.assertGreater(len(v_g2r_cands), 0, "Cross-shape 9-bit V_load Law1b G2R must succeed")
+        self.assertGreater(len(v_prepack_cands), 0, "Cross-shape 9-bit V_load Law1-HBM must succeed without 8-bit ldmatrix crash")
+        # V_load is in_loop=False, so its Law1a SMEM d=1 cost uses local_loop_mult=1.0 (<< 20 * 48 = 960)!
+        self.assertLess(v_smem_cands[0].total_cost_d1, 200.0)
+        # V_load's G2R swaps k bit 0<->1 (still 16B? Let's verify target_edge_id == 1 is set!)
+        self.assertEqual(v_g2r_cands[0].carrier_spec.target_edge_id, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

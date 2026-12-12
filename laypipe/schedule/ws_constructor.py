@@ -230,15 +230,19 @@ class SymmetricScheduleConstructor:
         conflict_choice_lists: list[list[StopCandidate]] = []
         for cres in bundle.conflict_results:
             conflict_edge_ids.append(cres.edge_id)
-            seen_keys: set[tuple[str, str, str, int]] = set()
+            seen_keys: set[tuple[str, str, str, int, int | None, int | None, str]] = set()
             choices: list[StopCandidate] = []
             source_cands = cres.pareto_candidates if cres.pareto_candidates else (cres.best_d1, cres.best_d3)
             for sc in source_cands:
+                target_tag = sc.propagation_trace[-1] if sc.propagation_trace else ""
                 key = (
                     sc.stop_point,
                     sc.carrier_spec.storage_scope,
                     sc.repack_spec.variant if sc.repack_spec else "",
                     int(sc.carrier_spec.shfl_rounds),
+                    sc.carrier_spec.target_op_id,
+                    sc.carrier_spec.target_edge_id,
+                    target_tag,
                 )
                 if key not in seen_keys:
                     seen_keys.add(key)
@@ -406,60 +410,112 @@ class SymmetricScheduleConstructor:
             fo.consumer_edges[0]: fo for fo in bundle.fanout_results
         }
 
-        for eid, edge in sorted(fg.edges.items()):
-            # 1. Conflict edge controlled by BPP candidate
-            if eid in conflict_map:
-                sc = conflict_map[eid]
-                base_cs = sc.carrier_spec
-                if sc.repack_spec is not None:
-                    repacks.append(sc.repack_spec)
-                # Respect CopyAbsorptionReport: only expand ring slots if SMEM carrier supports async
-                if base_cs.storage_scope == "shared.dyn" and base_cs.carrier_kind in (
-                    "RingSMEM",
-                    "PrepackHBM",
+        # Redirect cross-branch (Direction 3 sibling turnaround) candidates onto their actual
+        # sibling absorption edge so SMEM/Reg accounting & Codegen target the sibling Load!
+        sibling_target_map: dict[int, StopCandidate] = {}
+        sibling_origin_edges: dict[int, int] = {}
+        for orig_eid, sc in conflict_map.items():
+            tgt_eid = sc.carrier_spec.target_edge_id
+            is_sib_turn = any("sibling_turn" in step for step in sc.propagation_trace)
+            if (
+                is_sib_turn
+                and tgt_eid is not None
+                and tgt_eid != orig_eid
+                and tgt_eid in fg.edges
+                and tgt_eid not in conflict_map
+                and tgt_eid not in sibling_target_map
+            ):
+                sibling_target_map[tgt_eid] = sc
+                sibling_origin_edges[orig_eid] = tgt_eid
+
+        def _materialize_conflict_carrier(target_eid: int, sc: StopCandidate) -> CarrierSpec:
+            base_cs = sc.carrier_spec
+            if sc.repack_spec is not None:
+                repacks.append(sc.repack_spec)
+            if base_cs.storage_scope == "shared.dyn" and base_cs.carrier_kind in (
+                "RingSMEM",
+                "PrepackHBM",
+            ):
+                can_async_ring = True
+                if (
+                    base_cs.absorption is not None
+                    and base_cs.absorption.path_kind in ("G2S", "G2R")
+                    and not (
+                        base_cs.absorption.can_cp_async
+                        or (self.hw.supports_tma and base_cs.absorption.can_tma)
+                    )
                 ):
-                    can_async_ring = True
-                    if (
-                        base_cs.absorption is not None
-                        and base_cs.absorption.path_kind in ("G2S", "G2R")
-                        and not (
-                            base_cs.absorption.can_cp_async
-                            or (self.hw.supports_tma and base_cs.absorption.can_tma)
-                        )
-                    ):
-                        can_async_ring = False
-                    # Marlin 4-bit compressed SMEM naturally supports deep 4-stage async ring
-                    ver = ring_slots if (can_async_ring and stage_depth >= 2) else 1
-                    async_proto = (
-                        "merged_ring_mbarrier" if self.hw.supports_tma else "cp_async_ring"
-                    )
-                    sync = (
-                        async_proto
-                        if (can_async_ring and ver >= 2)
-                        else ("explicit_bar_cvt" if base_cs.stop_point == "stop0_cvt" else "none")
-                    )
-                    carriers[eid] = CarrierSpec(
-                        edge_id=eid,
-                        carrier_kind=base_cs.carrier_kind,
-                        stop_point=base_cs.stop_point,
-                        version_count=ver,
-                        storage_scope="shared.dyn",
-                        sync_protocol=sync,
-                        absorption=base_cs.absorption,
-                        repack_matrix_a=base_cs.repack_matrix_a,
-                        repack_hbm_map=base_cs.repack_hbm_map,
-                        common_swizzle=base_cs.common_swizzle,
-                        store_vec_bytes=base_cs.store_vec_bytes,
-                        shfl_rounds=base_cs.shfl_rounds,
-                        shfl_bfly_masks=base_cs.shfl_bfly_masks,
-                        filtration_m_mid=base_cs.filtration_m_mid,
-                        filtration_p_prop=base_cs.filtration_p_prop,
-                        uses_ldsm_trans=base_cs.uses_ldsm_trans,
-                        materialized_copy_mode=base_cs.materialized_copy_mode,
-                    )
-                else:
-                    # DirectReg / PrepackHBM(G2R) / ScratchSMEM stays single-slot
-                    carriers[eid] = base_cs
+                    can_async_ring = False
+                ver = ring_slots if (can_async_ring and stage_depth >= 2) else 1
+                async_proto = (
+                    "merged_ring_mbarrier" if self.hw.supports_tma else "cp_async_ring"
+                )
+                sync = (
+                    async_proto
+                    if (can_async_ring and ver >= 2)
+                    else ("explicit_bar_cvt" if base_cs.stop_point == "stop0_cvt" else "none")
+                )
+                return CarrierSpec(
+                    edge_id=target_eid,
+                    carrier_kind=base_cs.carrier_kind,
+                    stop_point=base_cs.stop_point,
+                    version_count=ver,
+                    storage_scope="shared.dyn",
+                    sync_protocol=sync,
+                    absorption=base_cs.absorption,
+                    repack_matrix_a=base_cs.repack_matrix_a,
+                    repack_hbm_map=base_cs.repack_hbm_map,
+                    common_swizzle=base_cs.common_swizzle,
+                    store_vec_bytes=base_cs.store_vec_bytes,
+                    shfl_rounds=base_cs.shfl_rounds,
+                    shfl_bfly_masks=base_cs.shfl_bfly_masks,
+                    filtration_m_mid=base_cs.filtration_m_mid,
+                    filtration_p_prop=base_cs.filtration_p_prop,
+                    uses_ldsm_trans=base_cs.uses_ldsm_trans,
+                    materialized_copy_mode=base_cs.materialized_copy_mode,
+                    target_op_id=base_cs.target_op_id,
+                    target_edge_id=base_cs.target_edge_id,
+                )
+            if base_cs.edge_id == target_eid:
+                return base_cs
+            return CarrierSpec(
+                edge_id=target_eid,
+                carrier_kind=base_cs.carrier_kind,
+                stop_point=base_cs.stop_point,
+                version_count=base_cs.version_count,
+                storage_scope=base_cs.storage_scope,
+                sync_protocol=base_cs.sync_protocol,
+                absorption=base_cs.absorption,
+                repack_matrix_a=base_cs.repack_matrix_a,
+                repack_hbm_map=base_cs.repack_hbm_map,
+                common_swizzle=base_cs.common_swizzle,
+                store_vec_bytes=base_cs.store_vec_bytes,
+                shfl_rounds=base_cs.shfl_rounds,
+                shfl_bfly_masks=base_cs.shfl_bfly_masks,
+                filtration_m_mid=base_cs.filtration_m_mid,
+                filtration_p_prop=base_cs.filtration_p_prop,
+                uses_ldsm_trans=base_cs.uses_ldsm_trans,
+                materialized_copy_mode=base_cs.materialized_copy_mode,
+                target_op_id=base_cs.target_op_id,
+                target_edge_id=base_cs.target_edge_id,
+            )
+
+        for eid, edge in sorted(fg.edges.items()):
+            # 1a. Conflict redirected onto this sibling edge via Direction 3
+            if eid in sibling_target_map:
+                carriers[eid] = _materialize_conflict_carrier(eid, sibling_target_map[eid])
+                continue
+
+            # 1b. Origin conflict edge whose permutation was pushed onto a sibling edge
+            if eid in sibling_origin_edges:
+                carriers[eid] = _default_edge_carrier(
+                    fg, edge, stage_depth, ring_slots, supports_tma=self.hw.supports_tma
+                )
+                continue
+
+            # 1c. Conflict edge absorbed on its own branch (Direction 1 / Direction 2 / In-place)
+            if eid in conflict_map:
+                carriers[eid] = _materialize_conflict_carrier(eid, conflict_map[eid])
                 continue
 
             # 2. Fan-out load primary edge
@@ -532,7 +588,10 @@ class SymmetricScheduleConstructor:
         for eid in sorted(conflict_map):
             sc = conflict_map[eid]
             suffix = f"_{sc.repack_spec.variant}" if sc.repack_spec else ""
-            tag_parts.append(f"e{eid}:{sc.stop_point}{suffix}")
+            if eid in sibling_origin_edges:
+                tag_parts.append(f"e{eid}->e{sibling_origin_edges[eid]}:{sc.stop_point}{suffix}")
+            else:
+                tag_parts.append(f"e{eid}:{sc.stop_point}{suffix}")
         for eid, (mode, sync) in sorted(reloc_map.items()):
             tag_parts.append(f"e{eid}:{mode}" + ("_early" if sync == "early_rs_release" else ""))
 
