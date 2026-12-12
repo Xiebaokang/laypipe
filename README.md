@@ -15,7 +15,7 @@
 
 ![LayPipe 最新系统 H100 9 算子实测性能对比](docs/figures/fig_latest_9ops_benchmark.png)
 
-### 1.1 9 个代表性 Kernel 完整实测数据表（原始数据：[docs/latest_9ops_h100.json](docs/latest_9ops_h100.json)）
+### 1.1 NVIDIA H100 (`sm_90a`) 9 个代表性 Kernel 完整实测数据表（原始数据：[docs/latest_9ops_h100.json](docs/latest_9ops_h100.json)）
 
 | Kernel | 规模 / 精度 | `TileLang-Default`<br>*(用户指定 Buffer)* | `TileLang-Best`<br>*(+调优 `d`, 用户指定 Buffer)* | `Triton-Best`<br>*(3.7.1 最强调优)* | **`LayPipe`**<br>*(最新系统)* | vs `TL-Best`<br>*(95% CI)* | vs `Triton-Best`<br>*(95% CI)* | 触发的核心 LayPipe 机制 |
 |---|---|---:|---:|---:|---:|---:|---:|---|
@@ -31,6 +31,32 @@
 | **几何平均（9 算子汇总）** | — | — | — | — | — | **`1.44×`** *(vs Def **`1.47×`**)* | **`1.18×`** | **vs TileLang 9/9 全胜；vs Triton 8 胜 1 平** |
 
 > *注：`W8A16 Group-32` 在 4 路同场测试中 `LayPipe (119.39 µs, 143.9 TF)` 与 `Triton-Best (119.68 µs, 143.6 TF)` 基本持平（`1.00×`），在随后的独立 2 路复测中为 `0.98×`，属于统计持平区间；全部 9 个算子数值最大绝对误差 `MaxErr ∈ [0.0000, 0.0625]`。*
+
+### 1.2 NVIDIA A100 (`sm_80`) 7 个原生支持算子实测对比（原始数据：[docs/latest_7ops_a100.json](docs/latest_7ops_a100.json)）
+
+我们在 **NVIDIA A100-SXM4-80GB (`sm_80`)** 上采用完全一致的零偏置评测协议（同场 Cold-L2 3-Seed CUDA Graph + 1000 次 Bootstrap 95% CI + PyTorch FP32 数值精度审计，TileLang 与 LayPipe 共享完全相同的 `(BM, BN, BK, threads)` 合法搜索网格，Triton 3.7.1 切换为 A100 最优调优的非 TMA 指针 / `cp.async` 基线），对上述 9 个算子中 **A100 硬件原生支持的 7 个算子**进行了全量实测；由于 A100 (`sm_80`) 不具备 FP8 Tensor Core，`FP8 FA3 D=128` 与 `DeepSeek FP8-KV MLA` 两个 FP8 算子由系统根据 `hw.supports_fp8_tensorcore=False` 自动跳过。
+
+![LayPipe 最新系统 A100 7 算子实测性能对比](docs/figures/fig_latest_7ops_a100_benchmark.png)
+
+| Kernel | 规模 / 精度 | `TileLang-Default`<br>*(用户指定 Buffer)* | `TileLang-Best`<br>*(+调优 `d`, 用户指定 Buffer)* | `Triton-Best`<br>*(3.7.1 A100 最强调优)* | **`LayPipe`**<br>*(Ampere 原生)* | vs `TL-Best`<br>*(95% CI)* | vs `Triton-Best`<br>*(95% CI)* | 触发的核心 LayPipe (A100) 机制 |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **BF16 Gated GEMM** `(X*G^T)@W` | `2048³ BF16` | `24.9 TF` | `30.0 TF` | `78.4 TF` | **`55.1 TF`** | **`1.83×`** `[1.83–1.84]` | `0.70×` `[0.70–0.70]` | Law-1a Swizzle/`LDSM.T` + `SS→RS` (`A_gated` 0B SMEM) |
+| **Marlin FP4 (E2M1)** | `2048×4096×4096` | `118.2 TF` | `130.8 TF` | `82.1 TF` | **`141.7 TF`** | **`1.09×`** `[1.08–1.09]` | **`1.74×`** `[1.73–1.74]` | Ampere `Native-SR`（`mma.sync` 原生寄存器右操作数，0B 反量化 SMEM） |
+| **W4A16 INT4 Linear** | `2048³ INT4` | `71.5 TF` | `96.8 TF` | `59.4 TF` | **`108.8 TF`** | **`1.12×`** `[1.12–1.13]` | **`1.84×`** `[1.84–1.84]` | `half2` SIMD 快速反量化（FastCast）+ `d=1` 高并发 |
+| **W8A16 Group-32** | `2048³ INT8 G32` | `93.4 TF` | `114.2 TF` | `85.9 TF` | **`122.1 TF`** | **`1.06×`** `[1.06–1.07]` | **`1.41×`** `[1.40–1.41]` | Law-1b 零 SMEM Scale (`stop1b_g2r`) + `d=1` 高并发 |
+| **FusedMoE Gate+Up** | `2048³ 2-GEMM` | `104.7 TF` | `114.1 TF` | `172.2 TF` | **`178.8 TF`** | **`1.57×`** `[1.56–1.57]` | **`1.04×`** `[1.04–1.04]` | 对称 `RS→SS` 迁出 `input_buf` 降寄存器 (`254→222r`) + `cp.async` |
+| **FP8 FA3 D=128** | `B4 H32 S2048` | *N/A* | *N/A* | *N/A* | *Skipped* | — | — | A100 (`sm_80`) 硬件不支持 FP8 Tensor Core（自动跳过） |
+| **GQA Forward** | `B1 H32 G8 S4096` | `171.6 TF` | `184.4 TF` | `174.1 TF` | **`184.4 TF`** | **`1.00×`** `[1.00–1.00]` | **`1.06×`** `[1.06–1.07]` | 链式 `RS` + 自动收敛至 `d=1`（降 REG `255→186r`、SMEM `80→48 KiB`） |
+| **DeepSeek FP8-KV MLA** | `B64 H128 D512+64` | *N/A* | *N/A* | *N/A* | *Skipped* | — | — | A100 (`sm_80`) 硬件不支持 FP8 Tensor Core（自动跳过） |
+| **Mamba-2 `chunk_scan`** | `B4 H80 S4096` | `51.8 TF` | `52.5 TF` | `71.5 TF` | **`52.4 TF`** | **`1.00×`** `[1.00–1.00]` | `0.73×` `[0.73–0.73]` | 短循环 `d=1` 自动收敛（无 Hopper 误开 WS 代价，与 `TL-Best` 持平） |
+| **几何平均（7 算子汇总）** | — | — | — | — | — | **`1.21×`** *(vs Def **`1.38×`**)* | **`1.14×`** | **vs TileLang 7/7 零回退（5 胜 2 平）；vs Triton 5 胜 2 负** |
+
+![LayPipe A100 硬件资源画像与性能来源实证](docs/figures/fig_latest_7ops_a100_perf_sources.png)
+
+> **A100 (`sm_80`) 与 H100 (`sm_90a`) 跨架构机制对比总结**：
+> - **Ampere 原生寄存器右操作数（`Native-SR`）与量化反量化收益显著**：由于 Ampere `mma.sync` 原生支持 `Reg × Reg → Reg`，LayPipe 在 **`Marlin FP4`** 上无需触发 Hopper 双线性对偶转置，直接以 `Native-SR` 将动态 SMEM 从 **`26 → 10 KiB`（`-61%`）** 并切入 `64×64×64 T64` 高并发点，取得 **`141.7 TF`（`1.09×` vs `TL-Best`、`1.74×` vs `Triton-Best`）**；在 **`W4A16 INT4`**（`108.8 TF`，**`1.12×` vs `TL-Best`、`1.84×` vs `Triton-Best`**）与 **`W8A16 Group-32`**（`122.1 TF`，**`1.06×` vs `TL-Best`、`1.41×` vs `Triton-Best`**）上同样依靠 `half2` SIMD 与零 SMEM Scale 稳定胜出。
+> - **对称双向 Scope 迁移（`SS→RS` / `RS→SS`）跨代通用**：在 **`FusedMoE Gate+Up`** 上，LayPipe 反向将 `input_buf` 从寄存器迁入 SMEM，将寄存器从 **`254r → 222r`** 并解锁 2 级流水，达 **`178.8 TF`（`1.57×` vs `TL-Best`、`1.04×` vs `Triton-Best`）**；在 **`BF16 Gated GEMM`** 上通过 `A_gated` `SS→RS` + Swizzle 较 `TL-Best` 提速 **`1.83×`（`30.0 → 55.1 TF`）**（但受限于上游 TileLang 在 `sm_80` 未能对转置读 `G_shared[j, i]` 发射 `cp.async`，仍低于发射 3 级 `cp.async` 的 Triton `78.4 TF`）。
+> - **无 Hopper WS / WGMMA 算子实现严格零回退**：**`GQA Forward`** 与 **`Mamba-2 chunk_scan`** 在 H100 上的额外加速分别依赖 Hopper Post-WS Async WGMMA 循环旋转与关闭强制 Auto-WS；在无 WS 的 A100 上，LayPipe 自动收敛至最优 `d=1`（`GQA` **`184.4 TF`，`1.00×` vs `TL-Best`、`1.07×` vs `TL-Default`、`1.06×` vs `Triton-Best`**；`Mamba-2` **`52.4 TF`，`1.00×` vs `TL-Best`**，Triton 因 `127r` 4-CTA 并发达到 `71.5 TF`），全部 7 个算子数值最大绝对误差 `MaxErr ∈ [0.0000, 0.0625]`。
 
 ---
 
@@ -167,11 +193,13 @@ export PYTHONPATH=$PWD:$TILELANG_ROOT
 # 1. 运行全量回归测试（M0–M15，共 80 项：覆盖代数、3-Law 三方向传播、Marlin FP4、A100 sm_80、C++ SHFL/Duality/AsyncWG Pass）
 python -m pytest tests/ -v
 
-# 2. 复现本文档 9 个代表性 Kernel 的 H100 实测对比（LayPipe vs TileLang vs Triton 3.7.1）
-python laypipe/bench/laypipe_latest_showcase_bench.py --out docs/latest_9ops_h100.json
+# 2. 复现本文档代表性 Kernel 实测对比（自动识别 H100 9 算子 / A100 7 算子并跳过不支持的 FP8 算子）
+python laypipe/bench/laypipe_latest_showcase_bench.py --out docs/latest_9ops_h100.json   # H100 (sm_90a)
+python laypipe/bench/laypipe_latest_showcase_bench.py --out docs/latest_7ops_a100.json   # A100 (sm_80)
 
-# 3. 重新生成全部 300-DPI 性能对比图、硬件遥测归因图与系统总览图（需 matplotlib）
-python docs/generate_latest_figures.py
+# 3. 重新生成 300-DPI 性能对比图、硬件遥测归因图与系统总览图（需 matplotlib）
+python docs/generate_latest_figures.py                # 按可用 JSON 生成 H100 + A100 图
+python docs/generate_latest_figures.py --a100-only    # 仅重新生成 A100 实测图
 
 # 4. （A100 sm_80 专项验证与全网格双向牵制摸底）
 python -m pytest tests/test_m12_ampere_a100_support.py tests/test_m15_unified_strategies_fp4_a100.py -v

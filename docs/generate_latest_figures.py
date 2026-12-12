@@ -33,14 +33,16 @@ _FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
 ]
+_HAS_CJK_FONT = False
 for _fp in _FONT_CANDIDATES:
     if _fp and Path(_fp).is_file():
         font_manager.fontManager.addfont(_fp)
         _prop = font_manager.FontProperties(fname=_fp)
         plt.rcParams["font.family"] = _prop.get_name()
+        _HAS_CJK_FONT = True
         break
 else:
-    plt.rcParams["font.sans-serif"] = ["Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", "SimHei", "DejaVu Sans"]
+    plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
 
 # Clean high-contrast academic colorblind-safe palette
@@ -398,12 +400,265 @@ def generate_system_overview_figure() -> Path:
     return out
 
 
+def generate_a100_benchmark_figure(rows: List[Dict]) -> Path:
+    """Figure A100-1: 7-Kernel A100 (sm_80) Performance Comparison (TFLOPS + Speedup)."""
+    zh = _HAS_CJK_FONT
+    fig = plt.figure(figsize=(15.6, 10.4), dpi=300, facecolor="white")
+    fig.suptitle(
+        (
+            "LayPipe 最新系统 A100 (sm_80) 实测性能对比：LayPipe vs TileLang (最优调优) vs Triton 3.7.1 (最优调优)"
+            if zh
+            else "LayPipe Latest System on NVIDIA A100-SXM4-80GB (sm_80): LayPipe vs TileLang-Best vs Triton 3.7.1-Best"
+        ),
+        fontsize=14.6 if not zh else 15.2,
+        fontweight="bold",
+        color=C_NAVY,
+        y=0.975,
+    )
+    fig.text(
+        0.5,
+        0.942,
+        (
+            "注：A100 原生支持 7 个算子（自动跳过 2 个 FP8 算子：FP8 FA3 与 DeepSeek FP8-KV MLA）；TileLang/LayPipe 同网格零让子；Cold-L2 3-Seed CUDA Graph 实测"
+            if zh
+            else "7 A100-supported kernels (2 Hopper-only FP8 ops skipped: FP8 FA3 D=128 & DeepSeek FP8-KV MLA)  |  Identical Tile/Thread Grid  |  Cold-L2 3-Seed CUDA Graph"
+        ),
+        ha="center",
+        va="center",
+        fontsize=9.4,
+        color=C_GRAY,
+    )
+
+    gs = fig.add_gridspec(2, 1, height_ratios=[1.15, 1.0], hspace=0.40, left=0.06, right=0.98, top=0.895, bottom=0.095)
+
+    n = len(rows)
+    x = np.arange(n)
+
+    # Panel (a): Absolute Throughput (TFLOPS)
+    ax1 = fig.add_subplot(gs[0, 0])
+    w = 0.205
+    tl_def = [r["tl_default_tf"] for r in rows]
+    tl_best = [r["tl_best_tf"] for r in rows]
+    tri_best = [r["triton_best_tf"] for r in rows]
+    lp = [r["laypipe_tf"] for r in rows]
+
+    b1 = ax1.bar(
+        x - 1.5 * w, tl_def, w, color=C_SLATE, edgecolor="white",
+        label="TileLang-Default (默认 d，用户指定 Buffer 层次)" if zh else "TileLang-Default (canonical d, user buffer hierarchy)",
+    )
+    b2 = ax1.bar(
+        x - 0.5 * w, tl_best, w, color=C_BLUE, edgecolor="white",
+        label="TileLang-Best (调优 Tile+d，用户指定 Buffer 层次)" if zh else "TileLang-Best (tuned Tile + threads + d, user hierarchy)",
+    )
+    b3 = ax1.bar(
+        x + 0.5 * w, tri_best, w, color=C_ORANGE, edgecolor="white",
+        label="Triton-Best (3.7.1 最优调优，A100 Pointer/cp.async)" if zh else "Triton-Best (3.7.1 tuned A100 pointer / cp.async)",
+    )
+    b4 = ax1.bar(
+        x + 1.5 * w, lp, w, color=C_TEAL, edgecolor="white",
+        label="LayPipe (最新 5-Stage + 3-Law 联合编译，Ampere 原生)" if zh else "LayPipe (5-Stage + 3-Law Unified Compiler, Ampere-native)",
+    )
+
+    ymax = max(max(lp), max(tri_best), max(tl_best)) * 1.24
+    for bars, col, bold in [(b1, "#4A5A6A", False), (b2, C_NAVY, False), (b3, C_ORANGE_DARK, False), (b4, C_TEAL_DARK, True)]:
+        for b in bars:
+            h = b.get_height()
+            if h <= 0:
+                continue
+            ax1.text(
+                b.get_x() + b.get_width() / 2,
+                h + ymax * 0.014,
+                f"{h:.1f}" if h < 100 else f"{h:.0f}",
+                ha="center",
+                va="bottom",
+                fontsize=8.1 if not bold else 8.7,
+                fontweight="bold" if bold else "normal",
+                color=col,
+            )
+
+    ax1.set_xticks(x)
+    ax1.set_xticklabels([f"{r['short_name']}\n({r['shape']})" for r in rows], fontsize=8.6)
+    ax1.set_ylabel("实测算力 (TFLOPS，越高越好)" if zh else "Measured Throughput (TFLOPS, higher is better)", fontsize=10.3, fontweight="bold", color=C_NAVY)
+    ax1.set_ylim(0, ymax)
+    ax1.grid(axis="y", linestyle="--", alpha=0.38)
+    ax1.spines[["top", "right"]].set_visible(False)
+    ax1.legend(loc="upper left", ncol=2, fontsize=8.8, frameon=True, framealpha=0.96)
+    ax1.set_title(
+        "(a) 7 个 A100 原生支持 Kernel 绝对算力对比（TFLOPS）" if zh else "(a) Absolute Throughput across 7 A100-Supported Kernels (TFLOPS)",
+        fontsize=11.6, fontweight="bold", color=C_NAVY, loc="left", pad=8,
+    )
+
+    # Panel (b): Net Speedup vs TileLang-Default, TileLang-Best, Triton-Best
+    ax2 = fig.add_subplot(gs[1, 0])
+    w2 = 0.25
+    sp_def = [r["sp_vs_tl_default"] for r in rows]
+    sp_tl = [r["sp_vs_tl_best"] for r in rows]
+    sp_tri = [r["sp_vs_triton"] for r in rows]
+
+    gmean_tl = math.exp(sum(math.log(max(v, 1e-6)) for v in sp_tl) / n)
+    gmean_tri = math.exp(sum(math.log(max(v, 1e-6)) for v in sp_tri) / n)
+    gmean_def = math.exp(sum(math.log(max(v, 1e-6)) for v in sp_def) / n)
+
+    s1 = ax2.bar(
+        x - w2, sp_def, w2, color="#7FA1CC", edgecolor="white",
+        label=f"vs TileLang-Default ({'几何平均' if zh else 'Geomean'} {gmean_def:.2f}x)",
+    )
+    s2 = ax2.bar(
+        x, sp_tl, w2, color=C_TEAL, edgecolor="white",
+        label=f"vs TileLang-Best ({'几何平均' if zh else 'Geomean'} {gmean_tl:.2f}x)",
+    )
+    s3 = ax2.bar(
+        x + w2, sp_tri, w2, color=C_ORANGE, edgecolor="white",
+        label=f"vs Triton-Best ({'几何平均' if zh else 'Geomean'} {gmean_tri:.2f}x)",
+    )
+
+    ax2.axhline(1.0, color=C_RED, linestyle="--", linewidth=1.5, alpha=0.85, label="1.00x 持平基线" if zh else "1.00x Parity Baseline")
+    smax = max(max(sp_def), max(sp_tl), max(sp_tri)) * 1.24
+    for bars, col in [(s1, C_NAVY), (s2, C_TEAL_DARK), (s3, C_ORANGE_DARK)]:
+        for b in bars:
+            h = b.get_height()
+            ax2.text(
+                b.get_x() + b.get_width() / 2,
+                h + smax * 0.016,
+                f"{h:.2f}x",
+                ha="center",
+                va="bottom",
+                fontsize=8.3,
+                fontweight="bold",
+                color=col,
+            )
+
+    ax2.set_xticks(x)
+    ax2.set_xticklabels([r["short_name"] for r in rows], fontsize=9.1, fontweight="bold", color="#222")
+    ax2.set_ylabel("LayPipe 净加速比 (高于 1.00x 为胜出)" if zh else "LayPipe Speedup (>1.00x = Faster)", fontsize=10.3, fontweight="bold", color=C_NAVY)
+    ax2.set_ylim(0, smax)
+    ax2.grid(axis="y", linestyle="--", alpha=0.38)
+    ax2.spines[["top", "right"]].set_visible(False)
+    ax2.legend(loc="upper right", ncol=2, fontsize=8.8, frameon=True, framealpha=0.96)
+    ax2.set_title(
+        "(b) LayPipe 相对三大基线的纯编译器净加速比（A100 sm_80）" if zh else "(b) LayPipe Net Compiler Speedup over TileLang & Triton Baselines (A100 sm_80)",
+        fontsize=11.6, fontweight="bold", color=C_NAVY, loc="left", pad=8,
+    )
+
+    out = OUT_DIR / "fig_latest_7ops_a100_benchmark.png"
+    fig.savefig(out, dpi=300)
+    plt.close(fig)
+    print("Saved", out)
+    return out
+
+
+def generate_a100_perf_sources_figure(rows: List[Dict]) -> Path:
+    """Figure A100-2: Hardware Resource Telemetry (REG & SMEM) on A100 (sm_80)."""
+    zh = _HAS_CJK_FONT
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.0, 6.2), dpi=300, facecolor="white")
+    fig.suptitle(
+        (
+            "A100 (sm_80) 性能来源实证：寄存器与动态 SMEM 硬件资源画像对比"
+            if zh
+            else "A100 (sm_80) Performance Sources: Hardware Register & Dynamic SMEM Footprint Comparison"
+        ),
+        fontsize=14.2,
+        fontweight="bold",
+        color=C_NAVY,
+        y=0.975,
+    )
+
+    n = len(rows)
+    x = np.arange(n)
+    w = 0.27
+
+    # Panel (a): Register usage per thread
+    reg_tl = [max(0, r["tl_best_reg"]) for r in rows]
+    reg_tri = [max(0, r["triton_best_reg"]) for r in rows]
+    reg_lp = [max(0, r["laypipe_reg"]) for r in rows]
+
+    b1 = ax1.bar(x - w, reg_tl, w, color=C_BLUE, edgecolor="white", label="TileLang-Best")
+    b2 = ax1.bar(x, reg_tri, w, color=C_ORANGE, edgecolor="white", label="Triton-Best")
+    b3 = ax1.bar(x + w, reg_lp, w, color=C_TEAL, edgecolor="white", label="LayPipe")
+    ax1.axhline(128, color=C_RED, ls="--", lw=1.3, alpha=0.78, label="128 regs 4-CTA/SM 参考线" if zh else "128 regs (high-occupancy cliff)")
+    for bars, col in [(b1, C_NAVY), (b2, C_ORANGE_DARK), (b3, C_TEAL_DARK)]:
+        for b in bars:
+            h = b.get_height()
+            if h > 0:
+                ax1.text(b.get_x() + b.get_width() / 2, h + 4.5, f"{int(h)}", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=col)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels([r["short_name"] for r in rows], fontsize=8.4, rotation=14, ha="right")
+    ax1.set_ylabel("每线程寄存器数 (REG / thread)" if zh else "Registers per Thread (REG / thread)", fontsize=10.0, fontweight="bold", color=C_NAVY)
+    ax1.set_ylim(0, 330)
+    ax1.grid(axis="y", ls="--", alpha=0.35)
+    ax1.spines[["top", "right"]].set_visible(False)
+    ax1.legend(loc="upper center", ncol=2, fontsize=8.5, frameon=True, framealpha=0.96)
+    ax1.set_title(
+        "(a) 实测寄存器开销对比（FusedMoE 254→222r，GQA 186r vs Triton 255r）"
+        if zh
+        else "(a) Measured Register Footprint (FusedMoE 254->222r, GQA 186r vs Triton 255r)",
+        fontsize=10.6, fontweight="bold", color=C_NAVY, pad=8,
+    )
+
+    # Panel (b): Dynamic SMEM footprint (KiB)
+    smem_tl = [max(0, r["tl_best_smem"]) / 1024.0 for r in rows]
+    smem_tri = [max(0, r["triton_best_smem"]) / 1024.0 for r in rows]
+    smem_lp = [max(0, r["laypipe_smem"]) / 1024.0 for r in rows]
+
+    s1 = ax2.bar(x - w, smem_tl, w, color=C_BLUE, edgecolor="white", label="TileLang-Best")
+    s2 = ax2.bar(x, smem_tri, w, color=C_ORANGE, edgecolor="white", label="Triton-Best")
+    s3 = ax2.bar(x + w, smem_lp, w, color=C_TEAL, edgecolor="white", label="LayPipe")
+    ax2.axhline(163, color=C_RED, ls="--", lw=1.3, alpha=0.80, label="A100 163 KiB SMEM 容量墙" if zh else "A100 163 KiB SMEM Ceiling")
+    ax2.axhline(81.5, color=C_PURPLE, ls=":", lw=1.4, alpha=0.85, label="A100 81.5 KiB 2-CTA 悬崖" if zh else "A100 81.5 KiB 2-CTA/SM Cliff")
+    for bars, col in [(s1, C_NAVY), (s2, C_ORANGE_DARK), (s3, C_TEAL_DARK)]:
+        for b in bars:
+            h = b.get_height()
+            if h > 0:
+                ax2.text(b.get_x() + b.get_width() / 2, h + 2.8, f"{h:.0f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=col)
+    ax2.set_xticks(x)
+    ax2.set_xticklabels([r["short_name"] for r in rows], fontsize=8.4, rotation=14, ha="right")
+    ax2.set_ylabel("动态共享内存占用 (KiB / CTA)" if zh else "Dynamic Shared Memory (KiB / CTA)", fontsize=10.0, fontweight="bold", color=C_NAVY)
+    ax2.set_ylim(0, 218)
+    ax2.grid(axis="y", ls="--", alpha=0.35)
+    ax2.spines[["top", "right"]].set_visible(False)
+    ax2.legend(loc="upper center", ncol=2, fontsize=8.3, frameon=True, framealpha=0.96)
+    ax2.set_title(
+        "(b) 实测 SMEM 占用对比（FP4 Native-SR 26→10 KiB，GQA 48 KiB vs Triton 80 KiB）"
+        if zh
+        else "(b) Dynamic SMEM Footprint (FP4 Native-SR 26->10 KiB, GQA 48 vs Triton 80 KiB)",
+        fontsize=10.6, fontweight="bold", color=C_NAVY, pad=8,
+    )
+
+    plt.tight_layout(rect=[0.01, 0.01, 0.99, 0.92])
+    out = OUT_DIR / "fig_latest_7ops_a100_perf_sources.png"
+    fig.savefig(out, dpi=300, bbox_inches="tight", pad_inches=0.14)
+    plt.close(fig)
+    print("Saved", out)
+    return out
+
+
 if __name__ == "__main__":
-    generate_system_overview_figure()
-    data_path = REPO_ROOT / "docs" / "latest_9ops_h100.json"
-    if data_path.exists():
-        rows = json.loads(data_path.read_text())
-        generate_benchmark_figure(rows)
-        generate_perf_sources_figure(rows)
-    else:
-        print(f"Benchmark JSON not found yet at {data_path}; skipped perf charts.")
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--a100-only", action="store_true", help="Only generate A100 figures")
+    parser.add_argument("--h100-only", action="store_true", help="Only generate H100 & overview figures")
+    parser.add_argument("--force", action="store_true", help="Regenerate CJK figures even without CJK font")
+    args = parser.parse_args()
+
+    if not args.a100_only:
+        if _HAS_CJK_FONT or args.force:
+            generate_system_overview_figure()
+            h100_path = REPO_ROOT / "docs" / "latest_9ops_h100.json"
+            if h100_path.exists():
+                rows = json.loads(h100_path.read_text())
+                generate_benchmark_figure(rows)
+                generate_perf_sources_figure(rows)
+            else:
+                print(f"H100 JSON not found at {h100_path}; skipped H100 charts.")
+        else:
+            print("No CJK font detected; preserving existing Chinese H100/overview PNGs (pass --force to overwrite).")
+
+    if not args.h100_only:
+        a100_path = REPO_ROOT / "docs" / "latest_7ops_a100.json"
+        if a100_path.exists():
+            a100_rows = json.loads(a100_path.read_text())
+            generate_a100_benchmark_figure(a100_rows)
+            generate_a100_perf_sources_figure(a100_rows)
+        else:
+            print(f"A100 JSON not found at {a100_path}; skipped A100 charts.")
