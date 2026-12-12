@@ -863,7 +863,7 @@ class GrayBoxJointTuner:
 
         For each candidate `(tile_shape, num_warps)`:
           1. Builds the IR via `prim_func_builder`, lifts its Stage-0/1 TileFlowGraph + ELL;
-          2. Runs Stage-2 BPP (with Orbit + Stop 1c Filtration + FanOut + Duality) +
+          2. Runs Stage-2 Unified 3-Law BPP (3-Direction Propagation + Filtration + FanOut + Duality) +
              `SymmetricScheduleConstructor` + `UnifiedVerifier` (`±16r` soft margin) +
              `IntervalMaxPlusPruner` (Wave Quantization + unified MIO + short_scoreboard);
           3. Merges all surviving candidates into ONE unified Gray-Box BO loop with

@@ -165,7 +165,6 @@ def extract_tile_flow_from_prim_func(
                 anchor_layout=_make_2d_layout(transposed=False),
                 boundary_attr=battr,
                 ell=ell_load,
-                orbit_freedoms=("warp_perm", "reg_rename"),
             )
         )
         return op_id
@@ -238,7 +237,6 @@ def extract_tile_flow_from_prim_func(
                     ldmatrix_layout=pnode.ldmatrix_layout,
                     permuted_store_layout=pnode.permuted_store_layout,
                     ell=p_ell,
-                    orbit_freedoms=pnode.orbit_freedoms,
                 )
 
         out_shape = tuple(int(d) for d in out_info.get("shape", []) if int(d) > 0)

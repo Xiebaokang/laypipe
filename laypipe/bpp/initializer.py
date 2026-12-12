@@ -1,21 +1,21 @@
-"""Anchor-First F2 Max-Granularity Initializer (Section 3.1 of README.md).
+"""Stage 1: Anchor-First F2 Layout Inference & Unified Conflict Cut-Set Extraction.
 
 Replaces TileLang's greedy crash-on-conflict LayoutInference with a two-step
 algebraic initialization:
-  1. Lock only true hardware anchors (WGMMA/MMA, LOP3, Store ABI) and HBM maps;
+  1. Lock only true hardware anchors (WGMMA/MMA, Dequant, Store ABI) and HBM maps;
      synthesize widest-granularity 128-bit coalesced initial layouts M_init^load
      directly from hbm_map without freezing load layouts as immutable.
   2. Propagate forward from loads and backward from compute/store anchors across
-     lossless ops without overwriting or crashing, exposing the minimal hard
-     conflict cut-set E_conflict and multi-consumer FanOut conflicts.
+     lossless ops without overwriting or crashing, uniformly exposing EVERY
+     layout mismatch (M_src != M_dst) as a unified ConflictEdge (e*, T) for
+     Stage 2 3-direction propagation & 3-law absorption (plus multi-consumer FanOut).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from laypipe.algebra import F2Matrix, HybridAddressMap, LinearLayout
-from laypipe.bpp.orbit import OrbitIntersectionResult, OrbitIntersectionSolver, orbit_from_node
 from laypipe.ir import FlowEdge, FlowNode, TileFlowGraph
 
 LOSSLESS_OPS = frozenset({"elem", "cast", "reshape", "broadcast", "view", "lop3_dequant", "fp4_dequant"})
@@ -50,8 +50,6 @@ class InitResult:
     node_backward_layouts: dict[int, LinearLayout]
     conflicts: tuple[ConflictEdge, ...]
     fanout_conflicts: tuple[FanOutConflict, ...]
-    orbit_resolutions: dict[int, OrbitIntersectionResult] = field(default_factory=dict)
-    eliminated_fake_conflicts: tuple[int, ...] = ()
 
 
 def synthesize_widest_load_layout(
@@ -104,16 +102,13 @@ def synthesize_widest_load_layout(
 
 
 class AnchorFirstInitializer:
-    """Two-step Anchor-First F2 initializer producing minimal hard conflict cut-set."""
+    """Stage 1 Engine: Anchor-First F2 layout inference producing the unified conflict cut-set."""
 
     @staticmethod
     def initialize(
         fg: TileFlowGraph,
         lane_bits: int = 5,
         warp_bits: int = 3,
-        *,
-        enable_orbit_intersection: bool = True,
-        suppress_paired_contraction: bool = False,
     ) -> InitResult:
         topo = fg.topological_order()
         fwd: dict[int, LinearLayout] = {}
@@ -163,10 +158,11 @@ class AnchorFirstInitializer:
                     bwd[op_id] = bwd[e.dst_op]
                     break
 
-        # Step 2c: Stage-1 Same-Domain Orbit Intersection & Minimal Hard Conflict Cut-Set!
+        # Step 2c: Unified Conflict Cut-Set — EVERY edge with M_src != M_dst enters Stage 2!
+        # Zero artificial "fake vs real conflict" split: local zero-cost resolutions (reg rename,
+        # coalescing-preserving load warp align, Reduce kernel, head-on cancellation) are absorbed
+        # uniformly in Stage 2 and auto-collapsed to 1 plan by 5D Pareto pruning.
         conflicts: list[ConflictEdge] = []
-        orbit_resolutions: dict[int, OrbitIntersectionResult] = {}
-        eliminated_fake: list[int] = []
         for edge in fg.edges.values():
             if edge.src_op in fwd and edge.dst_op in bwd:
                 m_src = fwd[edge.src_op]
@@ -180,20 +176,7 @@ class AnchorFirstInitializer:
                 if m_src.matrix.num_rows != m_dst.matrix.num_rows:
                     continue
                 if m_src.matrix != m_dst.matrix or m_src.in_dims != m_dst.in_dims:
-                    src_node = fg.nodes[edge.src_op]
                     dst_node = fg.nodes[edge.dst_op]
-                    if enable_orbit_intersection and m_src.in_dims == m_dst.in_dims:
-                        orb_s = orbit_from_node(src_node, m_src)
-                        orb_d = orbit_from_node(dst_node, m_dst)
-                        ores = OrbitIntersectionSolver.intersect(orb_s, orb_d)
-                        orbit_resolutions[edge.edge_id] = ores
-                        if ores.eliminated_fake_conflict:
-                            # Pure zero-cost local orbit alignment (reg rename / warp align) is resolved
-                            # immediately in Stage 1. Paired contraction-axis P_K alignment is resolved
-                            # in Stage 1 when suppress_paired_contraction=True, or tagged for BPP paired_onchip.
-                            if ores.resolution_kind != "orbit_contraction_pk" or suppress_paired_contraction:
-                                eliminated_fake.append(edge.edge_id)
-                                continue
                     conflicts.append(
                         ConflictEdge(
                             edge_id=edge.edge_id,
@@ -241,26 +224,4 @@ class AnchorFirstInitializer:
             node_backward_layouts=bwd,
             conflicts=tuple(conflicts),
             fanout_conflicts=tuple(fanouts),
-            orbit_resolutions=orbit_resolutions,
-            eliminated_fake_conflicts=tuple(eliminated_fake),
-        )
-
-
-class OrbitLayoutInference:
-    """Stage 1 Entry Point: Same-Domain Anchor Orbit Emission & Intersection."""
-
-    @staticmethod
-    def infer(
-        fg: TileFlowGraph,
-        *,
-        lane_bits: int = 5,
-        warp_bits: int = 3,
-        suppress_paired_contraction: bool = True,
-    ) -> InitResult:
-        return AnchorFirstInitializer.initialize(
-            fg,
-            lane_bits=lane_bits,
-            warp_bits=warp_bits,
-            enable_orbit_intersection=True,
-            suppress_paired_contraction=suppress_paired_contraction,
         )

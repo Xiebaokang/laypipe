@@ -162,7 +162,7 @@ class TestM15UnifiedStrategiesFp4A100(unittest.TestCase):
         fg.add_edge(FlowEdge(2, 2, 3, operand_role="data", tile_bytes=8192))
         fg.add_edge(FlowEdge(3, 3, 4, operand_role="out", tile_bytes=8192))
 
-        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg)
+        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg)
         cr = [r for r in bundle.conflict_results if r.edge_id == 0][0]
         all_traces = [c.propagation_trace for c in cr.candidates]
 
@@ -205,7 +205,7 @@ class TestM15UnifiedStrategiesFp4A100(unittest.TestCase):
         fg_mma.add_edge(FlowEdge(0, 0, 2, operand_role="lhs", tile_bytes=8192))
         fg_mma.add_edge(FlowEdge(1, 1, 2, operand_role="rhs", tile_bytes=16384))
 
-        b_mma = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg_mma)
+        b_mma = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg_mma)
         cr_mma = [r for r in b_mma.conflict_results if r.edge_id == 0][0]
         mma_traces = [c.propagation_trace for c in cr_mma.candidates]
         self.assertTrue(
@@ -247,7 +247,7 @@ class TestM15UnifiedStrategiesFp4A100(unittest.TestCase):
         fg_down.add_edge(FlowEdge(0, 0, 1, tile_bytes=8192))
         fg_down.add_edge(FlowEdge(1, 1, 2, tile_bytes=8192))
 
-        b_down = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg_down)
+        b_down = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg_down)
         cr_down = [r for r in b_down.conflict_results if r.edge_id == 0][0]
         down_traces = [c.propagation_trace for c in cr_down.candidates]
         # Dir 1 (Upstream to A_load) AND Dir 2 (Downstream through unary_scale -> Out_store) both found!
@@ -327,7 +327,7 @@ class TestM15UnifiedStrategiesFp4A100(unittest.TestCase):
         fg.add_node(FlowNode(6, "gemm_rhs", "wgmma", anchor_layout=m_mix))
         fg.add_edge(FlowEdge(3, 5, 6, operand_role="rhs", tile_bytes=16384))
 
-        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg)
+        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg)
         stops_seen = {
             c.stop_point
             for cr in bundle.conflict_results
@@ -379,13 +379,13 @@ class TestM15UnifiedStrategiesFp4A100(unittest.TestCase):
         fg.add_edge(FlowEdge(0, 0, 1, operand_role="data", elem_bits=4, tile_bytes=4096))
         fg.add_edge(FlowEdge(1, 1, 2, operand_role="rhs", elem_bits=16, tile_bytes=16384))
 
-        b_h100 = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg)
+        b_h100 = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg)
         cr_h = [r for r in b_h100.conflict_results if r.edge_id == 1][0]
         h_stops = {c.stop_point for c in cr_h.candidates}
         self.assertIn("stop1d_carrier_duality", h_stops)
         self.assertIn("stop2_prepack_hbm", h_stops)
 
-        b_a100 = BoundedPermPropagator(hw=DEFAULT_AMPERE_SPEC, enable_orbit_intersection=False).run(fg)
+        b_a100 = BoundedPermPropagator(hw=DEFAULT_AMPERE_SPEC).run(fg)
         cr_a = [r for r in b_a100.conflict_results if r.edge_id == 1][0]
         a_stops = {c.stop_point for c in cr_a.candidates}
         # On A100, mma.sync is Reg x Reg -> Reg natively, so Duality swap is NOT required!

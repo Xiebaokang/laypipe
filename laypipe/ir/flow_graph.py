@@ -59,9 +59,8 @@ class FlowNode:
     ldmatrix_layout: LinearLayout | None = None
     # Optional altered downstream store layout when propagating perm through this op.
     permuted_store_layout: LinearLayout | None = None
-    # Stage 0 Unified ELL + Stage 1 Orbit equivalence freedoms + Stage 2 View matrix.
+    # Stage 0 Unified ELL + Stage 2 View matrix.
     ell: ExtendedLinearLayout | None = None
-    orbit_freedoms: tuple[str, ...] = ()
     view_matrix: F2Matrix | None = None
 
 
@@ -209,18 +208,4 @@ class TileFlowGraph:
                 dm_kind = "none"
             self.edges[eid] = replace(e, domain=dom, dual_mode_kind=dm_kind)
             assigned[eid] = dom
-
-        # Populate default Stage 1 orbit freedoms if not explicitly set
-        for op_id, n in list(self.nodes.items()):
-            if n.orbit_freedoms:
-                continue
-            if n.op_kind == "load":
-                freedoms: tuple[str, ...] = ("warp_perm", "reg_rename")
-            elif n.op_kind in ("wgmma", "mma"):
-                freedoms = ("contraction_k", "reg_rename")
-            elif n.op_kind in ("elem", "cast", "reshape", "broadcast"):
-                freedoms = ("elem_iso", "reg_rename")
-            else:
-                freedoms = ("reg_rename",)
-            self.nodes[op_id] = replace(n, orbit_freedoms=freedoms)
         return assigned

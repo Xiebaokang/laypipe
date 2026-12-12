@@ -67,7 +67,7 @@ class TestM14ThreeLawFirstPrinciples(unittest.TestCase):
         )
         fg.add_edge(FlowEdge(0, 0, 1, tile_bytes=16384, elem_bits=16))
 
-        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg)
+        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg)
         self.assertEqual(len(bundle.conflict_results), 1)
         cr = bundle.conflict_results[0]
         stop1a = [c for c in cr.candidates if c.stop_point == "stop1a_s2r"]
@@ -142,7 +142,7 @@ class TestM14ThreeLawFirstPrinciples(unittest.TestCase):
         fg.add_node(FlowNode(1, "row_sum", "reduce", anchor_layout=m_red, contraction_dim="k"))
         fg.add_edge(FlowEdge(0, 0, 1, tile_bytes=8192, elem_bits=16))
 
-        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg)
+        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg)
         cr = bundle.conflict_results[0]
         # 5D Pareto pruner MUST collapse to the UNIQUE (0,0,0,0,0) solution!
         self.assertEqual(len(cr.pareto_candidates), 1)
@@ -173,7 +173,7 @@ class TestM14ThreeLawFirstPrinciples(unittest.TestCase):
         fg.add_edge(FlowEdge(1, 1, 2, operand_role="rhs", tile_bytes=8192))
         fg.add_edge(FlowEdge(2, 2, 3, operand_role="lhs", tile_bytes=8192))
 
-        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg)
+        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg)
         cr0 = [r for r in bundle.conflict_results if r.edge_id == 0][0]
         self.assertEqual(len(cr0.pareto_candidates), 1)
         self.assertTrue(cr0.pareto_candidates[0].effective_cost_5d().is_zero())
@@ -195,7 +195,7 @@ class TestM14ThreeLawFirstPrinciples(unittest.TestCase):
         fg.add_edge(FlowEdge(0, 0, 1, tile_bytes=8192))
         fg.add_edge(FlowEdge(1, 1, 2, tile_bytes=8192))
 
-        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC, enable_orbit_intersection=False).run(fg)
+        bundle = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg)
         self.assertEqual(len(bundle.conflict_results), 1)
         cr = bundle.conflict_results[0]
         self.assertEqual(len(cr.pareto_candidates), 1)

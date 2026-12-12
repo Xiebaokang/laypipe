@@ -1,17 +1,15 @@
-"""M13: Comprehensive End-to-End Verification of the New 5-Stage LayPipe Architecture.
+"""M13: Comprehensive End-to-End Verification of the Unified LayPipe Architecture.
 
-Tests every single component added across Stage 0 -> Stage 4:
-  - Stage 0: Hardware Profile H (H100 vs A100 SM count, LDSM.T, SHFL MIO caps, +/-16r margin),
-             Default Memory Domains (`reg`, `smem_fixed`, `dual_mode`),
+Tests every component across Stage 0 -> Stage 4:
+  - Stage 0: Hardware Profile H (H100 WGMMA vs A100 mma.sync RR, SM count, LDSM.T, SHFL MIO caps,
+             +/-16r margin), Default Memory Domains (`reg`, `smem_fixed`, `dual_mode`),
              Unified ELL (`tl.trans` == TileLang `[j,i]` == sub-byte bit packing over F2),
              Real Triton TTIR + @triton.jit frontend extraction.
-  - Stage 1: Same-Domain Anchor Orbit Intersection eliminating fake conflicts
-             (warp perm, reg rename, Tensor Core contraction-axis P_K) while preserving
-             true irreducible conflicts & HBM coalescing guard on non-pow2 strides.
-  - Stage 2: Bidirectional Perm Propagation + Stop 1c Filtration Factorization
-             (upstream Copy + Warp-SHFL with bit-exact 2^n verification & exact rank_F2 rounds,
-              downstream Pre-Store SHFL with output_abi cross-warp safety guard,
-              and dynamic_act semantic guard blocking Stop 2 PrepackHBM).
+  - Stage 1: Pure Anchor-First Layout Inference exposing EVERY M_src != M_dst uniformly as a conflict
+             (zero fake-vs-real conflict split), paired with Stage 2 zero-cost 5D Pareto auto-collapse
+             (load warp align, intra-thread reg rename, MMA contraction-axis P_K -> 1 unique 0-cost plan!).
+  - Stage 2: 3-Direction Perm Propagation + 3-Law Absorption (Stop 1c Filtration SHFL, Pre-Store SHFL,
+             Stop 1d Algebraic Duality, dynamic_act guard blocking Stop 2 PrepackHBM).
   - Stage 3: Multi-CTA Wave Quantization + Unified MIO + short_scoreboard physical prior,
              +/-16r soft register wall preservation before ptxas,
              Top-3 Tile cross-carrier diagonal stratified init jumping strict Nash traps,
@@ -20,7 +18,7 @@ Tests every single component added across Stage 0 -> Stage 4:
   - Stage 4: One-Shot Deterministic Lowering:
              - Real C++ `ApplyFiltrationShflPass` emitting compilable `tl::shfl_xor_sync` -> H100 SASS `SHFL`!
              - Real `TritonBackendC` compiling live Triton kernel & extracting real `(regs, smem, async_cp)`!
-             - Full `LayPipeCompiler` acyclic 5-stage pipeline on BOTH TileLang TIR and Triton TTIR!
+             - Full `LayPipeCompiler` acyclic pipeline on BOTH TileLang TIR and Triton TTIR!
 """
 
 import unittest
@@ -38,10 +36,8 @@ from laypipe.algebra import (
 )
 from laypipe.backends import TileLangBackendA, TritonBackendC
 from laypipe.bpp import (
-    AnchorOrbit,
+    AnchorFirstInitializer,
     BoundedPermPropagator,
-    OrbitIntersectionSolver,
-    OrbitLayoutInference,
 )
 from laypipe.ir import (
     CarrierSpec,
@@ -137,39 +133,66 @@ class TestM13FiveStageArchitecture(unittest.TestCase):
         self.assertIn("wgmma_a_rs_or_ss", dual_kinds)
 
     # ------------------------------------------------------------------
-    # Stage 1: Same-Domain Anchor Orbit Intersection
+    # Stage 1 + Stage 2: Unified Conflict Cut-Set & Zero-Cost 5D Pareto Collapse
     # ------------------------------------------------------------------
-    def test_03_stage1_orbit_intersection_eliminates_fake_conflicts(self) -> None:
-        f = HardwareFiltration(reg_bits=3, lane_bits=5, warp_bits=2)
-        m_id = F2Matrix.identity(10)
+    def test_03_stage1_unified_conflicts_and_stage2_zero_cost_pareto_collapse(self) -> None:
+        out_dims = {"c": 5, "r": 5}
+        in_dims = {"reg": 3, "lane": 5, "warp": 2}
+        hbm = HybridAddressMap.from_strides(out_dims, [1, 32], elem_bits=16)
+        m_id = LinearLayout(in_dims, out_dims, F2Matrix.identity(10))
 
-        # 1. Fake conflict: warp order swap (cols 8, 9 swapped)
-        m_warp_swap = F2Matrix(10, [1 << i for i in [0, 1, 2, 3, 4, 5, 6, 7, 9, 8]])
-        res_w = OrbitIntersectionSolver.intersect(
-            AnchorOrbit("load", m_id, f, vec_reg_bits=3, free_warp_perm=True),
-            AnchorOrbit("mma", m_warp_swap, f, vec_reg_bits=3),
-        )
-        self.assertTrue(res_w.orbit_intersected and res_w.eliminated_fake_conflict)
-        self.assertEqual(res_w.resolution_kind, "orbit_warp_align")
+        # 1. Load high-bit warp order swap (cols 8 <-> 9):
+        #    Stage 1 uniformly emits it as a conflict; Stage 2 Law 1b absorbs at Cost5D == (0,0,0,0,0)
+        #    and 5D Pareto collapses it to 1 unique zero-cost plan!
+        m_warp_swap = LinearLayout(in_dims, out_dims, F2Matrix(10, [1 << i for i in [0, 1, 2, 3, 4, 5, 6, 7, 9, 8]]))
+        fg_w = TileFlowGraph("unified_warp_swap")
+        fg_w.add_node(FlowNode(0, "ld", "load", anchor_layout=m_id, boundary_attr=TensorBoundaryAttr("dynamic_act", hbm, 16)))
+        fg_w.add_node(FlowNode(1, "mma", "wgmma", anchor_layout=m_warp_swap))
+        fg_w.add_edge(FlowEdge(0, 0, 1, tile_bytes=16384))
+        init_w = AnchorFirstInitializer.initialize(fg_w)
+        self.assertEqual(len(init_w.conflicts), 1)
+        b_w = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg_w, init_result=init_w)
+        self.assertEqual(len(b_w.conflict_results[0].pareto_candidates), 1)
+        self.assertTrue(b_w.conflict_results[0].pareto_candidates[0].effective_cost_5d().is_zero())
+        self.assertIn("law1_load_warp_align:ld", b_w.conflict_results[0].pareto_candidates[0].propagation_trace)
 
-        # 2. Fake conflict: Tensor Core contraction-axis P_K permutation (bits 0..4 = K)
-        m_k_perm = F2Matrix(10, [1 << i for i in [0, 2, 1, 4, 3, 5, 6, 7, 8, 9]])
-        res_k = OrbitIntersectionSolver.intersect(
-            AnchorOrbit("mma1", m_id, f, vec_reg_bits=3),
-            AnchorOrbit("mma2", m_k_perm, f, vec_reg_bits=3, contraction_bit_indices=(0, 1, 2, 3, 4)),
-        )
-        self.assertTrue(res_k.orbit_intersected and res_k.eliminated_fake_conflict)
-        self.assertEqual(res_k.resolution_kind, "orbit_contraction_pk")
-        self.assertIsNotNone(res_k.paired_contraction_perm)
+        # 2. Pure intra-thread register slot rename (cols 0 <-> 1, lane/warp untouched):
+        #    Stage 1 emits it uniformly; Stage 2 Law 2 (0-round) collapses to 1 unique zero-cost plan!
+        m_reg_swap = LinearLayout(in_dims, out_dims, F2Matrix(10, [1 << i for i in [1, 0, 2, 3, 4, 5, 6, 7, 8, 9]]))
+        fg_r = TileFlowGraph("unified_reg_rename")
+        fg_r.add_node(FlowNode(0, "mma1", "wgmma", anchor_layout=m_id))
+        fg_r.add_node(FlowNode(1, "mma2", "wgmma", anchor_layout=m_reg_swap))
+        fg_r.add_edge(FlowEdge(0, 0, 1, tile_bytes=16384))
+        b_r = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg_r)
+        self.assertEqual(len(b_r.conflict_results), 1)
+        self.assertEqual(len(b_r.conflict_results[0].pareto_candidates), 1)
+        self.assertTrue(b_r.conflict_results[0].pareto_candidates[0].effective_cost_5d().is_zero())
+        self.assertIn("law2_reg_rename", b_r.conflict_results[0].pareto_candidates[0].propagation_trace)
 
-        # 3. True irreducible conflict: 32x32 transpose swaps low col bits [0..4] with high row bits [5..9]
-        m_trans = F2Matrix(10, [1 << ((i + 5) % 10) for i in range(10)])
-        res_t = OrbitIntersectionSolver.intersect(
-            AnchorOrbit("load", m_id, f, vec_reg_bits=3, free_warp_perm=True),
-            AnchorOrbit("elem", m_trans, f, vec_reg_bits=3),
-        )
-        self.assertFalse(res_t.orbit_intersected)
-        self.assertEqual(res_t.resolution_kind, "irreducible")
+        # 3. MMA contraction-axis P_K permutation (bits 0..4 = k):
+        #    Stage 1 emits it uniformly; Stage 2 Law 3 resolves via paired on-chip contraction perm (0 cost)!
+        k_dims = {"k": 5, "m": 5}
+        m_k0 = LinearLayout(in_dims, k_dims, F2Matrix.identity(10))
+        m_k1 = LinearLayout(in_dims, k_dims, F2Matrix(10, [1 << i for i in [0, 2, 1, 4, 3, 5, 6, 7, 8, 9]]))
+        fg_k = TileFlowGraph("unified_mma_pk")
+        fg_k.add_node(FlowNode(0, "mma1", "wgmma", anchor_layout=m_k0))
+        fg_k.add_node(FlowNode(1, "mma2", "wgmma", anchor_layout=m_k1, contraction_dim="k"))
+        fg_k.add_edge(FlowEdge(0, 0, 1, tile_bytes=16384))
+        b_k = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg_k)
+        self.assertEqual(len(b_k.conflict_results), 1)
+        self.assertEqual(len(b_k.conflict_results[0].pareto_candidates), 1)
+        self.assertTrue(b_k.conflict_results[0].pareto_candidates[0].effective_cost_5d().is_zero())
+        self.assertEqual(b_k.conflict_results[0].pareto_candidates[0].stop_point, "paired_onchip")
+
+        # 4. Real non-zero conflict (32x32 transpose): stays non-zero and preserves multi-stop Pareto frontier!
+        m_trans = LinearLayout(in_dims, out_dims, F2Matrix(10, [1 << ((i + 5) % 10) for i in range(10)]))
+        fg_t = TileFlowGraph("unified_transpose_nonzero")
+        fg_t.add_node(FlowNode(0, "ld", "load", anchor_layout=m_id, boundary_attr=TensorBoundaryAttr("dynamic_act", hbm, 16)))
+        fg_t.add_node(FlowNode(1, "el", "elem", anchor_layout=m_trans, allow_ldsm_trans=True))
+        fg_t.add_edge(FlowEdge(0, 0, 1, tile_bytes=16384))
+        b_t = BoundedPermPropagator(hw=DEFAULT_HOPPER_SPEC).run(fg_t)
+        self.assertGreaterEqual(len(b_t.conflict_results[0].pareto_candidates), 2)
+        self.assertFalse(any(c.effective_cost_5d().is_zero() for c in b_t.conflict_results[0].pareto_candidates))
 
     # ------------------------------------------------------------------
     # Stage 2: Filtration Factorization (Stop 1c) + Bidirectional Propagation

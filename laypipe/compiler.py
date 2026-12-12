@@ -1,12 +1,13 @@
-"""Unified 5-Stage LayPipe Compiler Orchestrator (Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 -> Stage 4).
+"""Unified LayPipe Compiler Orchestrator (Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 -> Stage 4).
 
-Single acyclic compiler pipeline matching the finalized architecture:
-  Stage 0: Hardware Profile H + Default Domain Init + Unified ELL (TileLang TIR & Triton TTIR)
-  Stage 1: Same-Domain Anchor Orbit Intersection (eliminates fake conflicts; extracts exact (e*, T))
-  Stage 2: Bidirectional Perm Propagation & Carrier Materialization (Stops 0 / 1a / 1b / 1c / 1d / 2)
+Single acyclic compiler pipeline matching the finalized unified architecture:
+  Stage 0: Hardware Profile H (Hopper WGMMA vs Ampere mma.sync RR) + Unified ELL + Default Domains
+  Stage 1: Pure Anchor-First Layout Inference & Unified Conflict Cut-Set (ALL M_src != M_dst)
+  Stage 2: 3-Direction Perm Propagation (Upstream / Downstream / Sibling Turnaround + Duality),
+           3-Law First-Principle Absorption, 5D Pareto Zero-Cost Auto-Collapse & Schedule Pool
   Stage 3: Ternary Joint Decision U(Tile, Warps) x L(Stops) x P(Stages, WS) with Wave/MIO/Short-SB
            prior, +/-16r soft register wall, Top-3 Tile cross-carrier init, & real-time ptxas(async_cp)
-  Stage 4: One-Shot Deterministic Lowering (TileLang Backend A / Triton Backend C / PTX Backend B)
+  Stage 4: One-Shot Deterministic Lowering & Dual Codegen (TileLang Backend A / Triton Backend C)
 """
 
 from __future__ import annotations
@@ -21,10 +22,10 @@ from laypipe.backends import (
     TritonBackendC,
 )
 from laypipe.bpp import (
+    AnchorFirstInitializer,
     BoundedPermPropagator,
     BppPlanBundle,
     InitResult,
-    OrbitLayoutInference,
 )
 from laypipe.ir import (
     ExtractedTileFlow,
@@ -65,11 +66,10 @@ class Stage0Output:
 
 @dataclass(frozen=True, slots=True)
 class Stage1Output:
-    """Stage 1 result: Same-Domain Orbit Intersection & Exact Irreducible Conflict Cut-Set."""
+    """Stage 1 result: Pure Anchor-First Layout Inference & Unified Conflict Cut-Set."""
 
     init_result: InitResult
-    eliminated_fake_count: int
-    irreducible_conflict_count: int
+    conflict_count: int
     fanout_conflict_count: int
 
 
@@ -177,38 +177,31 @@ class LayPipeCompiler:
         )
 
     # ------------------------------------------------------------------
-    # Stage 1: Same-Domain Anchor Orbit Intersection
+    # Stage 1: Pure Anchor-First Layout Inference & Unified Conflict Cut-Set
     # ------------------------------------------------------------------
-    def stage1_orbit_infer(
-        self,
-        fg: TileFlowGraph,
-        *,
-        suppress_paired_contraction: bool = True,
-    ) -> Stage1Output:
-        """Stage 1: Intersect anchor orbits within same domain to eliminate fake conflicts."""
-        init_res = OrbitLayoutInference.infer(
-            fg, suppress_paired_contraction=suppress_paired_contraction
-        )
+    def stage1_infer_conflicts(self, fg: TileFlowGraph) -> Stage1Output:
+        """Stage 1: Infer widest-load & compute anchors and expose EVERY M_src != M_dst conflict."""
+        init_res = AnchorFirstInitializer.initialize(fg)
         return Stage1Output(
             init_result=init_res,
-            eliminated_fake_count=len(init_res.eliminated_fake_conflicts),
-            irreducible_conflict_count=len(init_res.conflicts),
+            conflict_count=len(init_res.conflicts),
             fanout_conflict_count=len(init_res.fanout_conflicts),
         )
 
     # ------------------------------------------------------------------
-    # Stage 2: Bidirectional Perm Propagation & Carrier Materialization
+    # Stage 2: 3-Direction Propagation, 3-Law Absorption & Schedule Pool
     # ------------------------------------------------------------------
     def stage2_propagate_and_materialize(
         self,
         fg: TileFlowGraph,
         *,
+        init_result: InitResult | None = None,
         config: ScheduleSpaceConfig | None = None,
         backend: str = "tilelang",
     ) -> Stage2Output:
-        """Stage 2: Bidirectional propagation + Stop 0/1a/1b/1c/1d/2 carrier materialization."""
+        """Stage 2: Unified 3-direction propagation + 3-law absorption + 5D Pareto collapse + pool."""
         cfg = config or ScheduleSpaceConfig.for_arch(self.arch, backend=backend)
-        bundle = self.propagator.run(fg)
+        bundle = self.propagator.run(fg, init_result=init_result)
         pool = self.constructor.construct(fg, bpp_bundle=bundle, config=cfg)
 
         hist: dict[str, int] = {}
@@ -352,9 +345,14 @@ class LayPipeCompiler:
             triton_constants=triton_constants,
             num_warps=num_warps,
         )
-        s1 = self.stage1_orbit_infer(s0.graph, suppress_paired_contraction=True)
+        s1 = self.stage1_infer_conflicts(s0.graph)
         backend_tag = "triton" if s0.frontend == "triton_ttir" else "tilelang"
-        s2 = self.stage2_propagate_and_materialize(s0.graph, config=config, backend=backend_tag)
+        s2 = self.stage2_propagate_and_materialize(
+            s0.graph,
+            init_result=s1.init_result,
+            config=config,
+            backend=backend_tag,
+        )
         pruned, tres, best_plan, best_rep = self.stage3_prune_and_decide(
             s0.graph,
             s2,

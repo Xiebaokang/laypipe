@@ -189,7 +189,6 @@ def extract_tile_flow_from_ttir(
                         anchor_layout=_make_2d_layout(transposed=False),
                         boundary_attr=battr,
                         ell=_make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits, hbm_map=hbm_map),
-                        orbit_freedoms=("warp_perm", "reg_rename"),
                     )
                 )
                 ssa_state[lhs] = {
@@ -234,7 +233,6 @@ def extract_tile_flow_from_ttir(
                         anchor_layout=_make_2d_layout(transposed=False),
                         contraction_dim="k",
                         ell=_make_2d_ell(shape, num_warps=num_warps, elem_bits=elem_bits),
-                        orbit_freedoms=("contraction_k", "reg_rename"),
                     )
                 )
                 for idx_u, u in enumerate(uses[:2]):
@@ -325,7 +323,6 @@ def extract_tile_flow_from_ttir(
                             ldmatrix_layout=pnode.ldmatrix_layout,
                             permuted_store_layout=pnode.permuted_store_layout,
                             ell=p_ell,
-                            orbit_freedoms=pnode.orbit_freedoms,
                         )
 
                 op_id = next_op_id

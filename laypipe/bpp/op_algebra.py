@@ -16,9 +16,107 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Sequence
 
-from laypipe.algebra import F2Matrix, LinearLayout
-from laypipe.bpp.orbit import contraction_bits_from_layout
+from laypipe.algebra import (
+    F2Matrix,
+    HardwareFiltration,
+    HierarchicalCopyAnalyzer,
+    HybridAddressMap,
+    LinearLayout,
+    f2_submatrix_rank,
+    leading_contiguous_vec_bits,
+)
 from laypipe.ir.flow_graph import FlowEdge, FlowNode, TileFlowGraph
+
+
+def contraction_bits_from_layout(layout: LinearLayout, contraction_dim: str | None) -> tuple[int, ...]:
+    """Return logical bit-index range inside `layout.out_dims` belonging to `contraction_dim`."""
+    if not contraction_dim:
+        return ()
+    off = 0
+    for name, nbits in layout.out_dims.items():
+        if name == contraction_dim:
+            return tuple(range(off, off + int(nbits)))
+        off += int(nbits)
+    return ()
+
+
+def is_pure_intra_thread_reg_rename(m_src: LinearLayout, m_dst: LinearLayout) -> bool:
+    """Law 2 degenerate 0-round check: True iff M_src -> M_dst is pure intra-thread register slot rename."""
+    if m_src.in_dims != m_dst.in_dims or m_src.matrix.num_rows != m_dst.matrix.num_rows:
+        return False
+    m_d_inv = m_dst.matrix.inverse()
+    if m_d_inv is None:
+        return False
+    f = HardwareFiltration(
+        reg_bits=m_src.in_dims.get("reg", 0),
+        lane_bits=m_src.in_dims.get("lane", 0),
+        warp_bits=m_src.in_dims.get("warp", 0),
+        subbyte_bits=m_src.in_dims.get("bit", 0),
+    )
+    t_mat = m_d_inv @ m_src.matrix
+    warp_cross = max(
+        f2_submatrix_rank(t_mat, list(f.warp_slice), list(f.f1_slice)),
+        f2_submatrix_rank(t_mat, list(f.f1_slice), list(f.warp_slice)),
+    )
+    lane_reg_rank = max(
+        f2_submatrix_rank(t_mat, list(f.lane_slice), list(f.f0_slice)),
+        f2_submatrix_rank(t_mat, list(f.f0_slice), list(f.lane_slice)),
+    )
+    if warp_cross != 0 or lane_reg_rank != 0:
+        return False
+    lane_mask = (1 << f.lane_bits) - 1
+    lane_block_id = all(
+        ((t_mat.cols[c] >> f.f0_bits) & lane_mask) == (1 << (c - f.f0_bits))
+        for c in f.lane_slice
+    )
+    warp_block_id = all(
+        (t_mat.cols[c] >> (f.f0_bits + f.lane_bits)) == (1 << (c - f.f0_bits - f.lane_bits))
+        for c in f.warp_slice
+    )
+    return lane_block_id and warp_block_id
+
+
+def is_zero_cost_load_warp_align(
+    m_src: LinearLayout,
+    m_dst: LinearLayout,
+    hbm_map: HybridAddressMap | None = None,
+    elem_bits: int = 16,
+) -> bool:
+    """Law 1b degenerate 0-cost check: True iff adopting M_dst at Load preserves full HBM coalescing."""
+    if m_src.in_dims != m_dst.in_dims or m_src.matrix.num_rows != m_dst.matrix.num_rows:
+        return False
+    f = HardwareFiltration(
+        reg_bits=m_src.in_dims.get("reg", 0),
+        lane_bits=m_src.in_dims.get("lane", 0),
+        warp_bits=m_src.in_dims.get("warp", 0),
+        subbyte_bits=m_src.in_dims.get("bit", 0),
+    )
+    if f.warp_bits <= 0:
+        return False
+    if hbm_map is not None and len(hbm_map.bit_strides_units) == m_dst.matrix.num_rows:
+        rep_s = HierarchicalCopyAnalyzer.analyze_g2r_hybrid(
+            m_src.matrix, hbm_map, reg_cols=f.f0_bits, lane_cols=f.lane_bits
+        )
+        rep_d = HierarchicalCopyAnalyzer.analyze_g2r_hybrid(
+            m_dst.matrix, hbm_map, reg_cols=f.f0_bits, lane_cols=f.lane_bits
+        )
+        f1_end = f.f0_bits + f.lane_bits
+        pure_warp_perm = m_src.matrix.cols[:f1_end] == m_dst.matrix.cols[:f1_end]
+        if not (pure_warp_perm or rep_d.downgrade_cost_cyc <= 0.0):
+            return False
+        return (
+            rep_d.gmem_sectors_32b <= rep_s.gmem_sectors_32b
+            and rep_d.max_vec_bytes >= rep_s.max_vec_bytes
+            and not rep_d.breaks_subbyte
+            and (not rep_s.can_cp_async or rep_d.can_cp_async)
+        )
+    vec_elems = max(1, 128 // max(1, elem_bits))
+    vec_bits = min(f.f0_bits, max(0, vec_elems.bit_length() - 1))
+    vec_bits_in_dst = leading_contiguous_vec_bits(m_dst.matrix.cols, f.f0_bits)
+    if vec_bits_in_dst < vec_bits:
+        return False
+    low_mask = (1 << vec_bits) - 1
+    return not any((m_dst.matrix.cols[c] & low_mask) != 0 for c in f.warp_slice)
 
 InvarianceKind = Literal["ABSORB_ZERO", "FORWARD_TO", "DUALITY_SWAP", "BLOCKED"]
 

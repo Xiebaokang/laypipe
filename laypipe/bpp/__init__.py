@@ -1,4 +1,4 @@
-"""Bounded Permutation Propagation (BPP) 4-stage engine and auto-Marlin derivation."""
+"""Unified Bounded Permutation Propagation (BPP) 3-Law Engine & Auto-Marlin Derivation."""
 
 from .auto_marlin import (
     derive_coalesced_hbm_pack,
@@ -11,7 +11,6 @@ from .initializer import (
     ConflictEdge,
     FanOutConflict,
     InitResult,
-    OrbitLayoutInference,
     synthesize_widest_load_layout,
 )
 from .op_algebra import (
@@ -21,13 +20,10 @@ from .op_algebra import (
     NextPropState,
     OpAlgebraRegistry,
     OpAlgebraTrait,
+    contraction_bits_from_layout,
+    is_pure_intra_thread_reg_rename,
+    is_zero_cost_load_warp_align,
     pareto_prune_5d,
-)
-from .orbit import (
-    AnchorOrbit,
-    OrbitIntersectionResult,
-    OrbitIntersectionSolver,
-    orbit_from_node,
 )
 from .propagator import (
     BoundedPermPropagator,
@@ -40,7 +36,6 @@ from .propagator import (
 
 __all__ = [
     "AnchorFirstInitializer",
-    "AnchorOrbit",
     "BoundedPermPropagator",
     "BppConflictResult",
     "BppFanOutResult",
@@ -55,15 +50,14 @@ __all__ = [
     "NextPropState",
     "OpAlgebraRegistry",
     "OpAlgebraTrait",
-    "OrbitIntersectionResult",
-    "OrbitIntersectionSolver",
-    "OrbitLayoutInference",
     "StopCandidate",
+    "contraction_bits_from_layout",
     "derive_coalesced_hbm_pack",
     "derive_ldmatrix_repack_matrix",
     "diagnose_conflict",
+    "is_pure_intra_thread_reg_rename",
+    "is_zero_cost_load_warp_align",
     "make_marlin_int4_anchors",
-    "orbit_from_node",
     "pareto_prune_5d",
     "propagate_and_absorb",
     "synthesize_widest_load_layout",

@@ -19,7 +19,7 @@ driven strictly by 3 first-principle laws over GF(2):
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from laypipe.algebra import (
@@ -39,13 +39,15 @@ from laypipe.bpp.initializer import (
     AnchorFirstInitializer,
     ConflictEdge,
     FanOutConflict,
+    InitResult,
 )
 from laypipe.bpp.op_algebra import (
     Cost5D,
     OpAlgebraRegistry,
+    is_pure_intra_thread_reg_rename,
+    is_zero_cost_load_warp_align,
     pareto_prune_5d,
 )
-from laypipe.bpp.orbit import OrbitIntersectionResult
 from laypipe.ir import CarrierSpec, FlowEdge, FlowNode, RepackSpec, TileFlowGraph
 
 MAX_PROP_DEPTH = 8
@@ -105,8 +107,6 @@ class BppPlanBundle:
     graph_name: str
     conflict_results: tuple[BppConflictResult, ...]
     fanout_results: tuple[BppFanOutResult, ...]
-    orbit_resolutions: dict[int, OrbitIntersectionResult] = field(default_factory=dict)
-    eliminated_fake_conflicts: tuple[int, ...] = ()
 
 
 def _check_store_coalescing_closure(
@@ -218,6 +218,35 @@ def _solve_cross_tier_load_boundary(
     """
     out: list[StopCandidate] = []
     if load_node.boundary_attr is None or load_node.boundary_attr.hbm_map is None:
+        # Abstract Load without explicit HBM map: still check Law 1b zero-cost warp alignment!
+        elem_bits_fb = load_node.boundary_attr.elem_bits if load_node.boundary_attr is not None else 16
+        if store_pen <= 0.0 and is_zero_cost_load_warp_align(m_src, m_dst, None, elem_bits=elem_bits_fb):
+            out.append(
+                StopCandidate(
+                    stop_point="stop1b_g2r",
+                    carrier_spec=CarrierSpec(
+                        edge_id=conflict.edge_id,
+                        carrier_kind="RegDirect",
+                        stop_point="stop1b_g2r",
+                        version_count=1,
+                        storage_scope="local.fragment",
+                        sync_protocol="none",
+                        store_vec_bytes=store_vec,
+                        materialized_copy_mode="g2r",
+                    ),
+                    repack_spec=None,
+                    comm_cost_cyc=0.0,
+                    mem_cost_cyc=0.0,
+                    store_closure_penalty_cyc=0.0,
+                    repack_amortized_cyc=0.0,
+                    total_cost_d1=0.0,
+                    total_cost_d3=0.0,
+                    store_vec_bytes=store_vec,
+                    notes=f"Law1 Zero-Cost Load Warp Alignment on {load_node.name}",
+                    cost_5d=Cost5D(0.0, 0.0, 0.0, 0, 0),
+                    propagation_trace=trace + (f"law1_load_warp_align:{load_node.name}",),
+                )
+            )
         return out
 
     battr = load_node.boundary_attr
@@ -332,6 +361,14 @@ def _solve_cross_tier_load_boundary(
     mem_cost = abs_mem_cyc * loop_mult * traffic
     c_d1 = mem_cost + store_pen
     c_d3 = mem_cost + async_loss_d3 + store_pen
+    is_zero_g2r = (
+        store_pen <= 0.0
+        and async_loss_d3 <= 0.0
+        and not g2r_dst.breaks_subbyte
+        and is_zero_cost_load_warp_align(m_src, m_dst, hbm_orig, elem_bits=elem_bits)
+    )
+    g2r_tag = f"law1_load_warp_align:{load_node.name}" if is_zero_g2r else f"law1_g2r:{load_node.name}"
+    g2r_cost_5d = Cost5D(0.0, 0.0, 0.0, 0, 0) if is_zero_g2r else Cost5D(0.0, c_d1, c_d3, 0, 0)
     out.append(
         StopCandidate(
             stop_point="stop1b_g2r",
@@ -348,15 +385,19 @@ def _solve_cross_tier_load_boundary(
             ),
             repack_spec=None,
             comm_cost_cyc=0.0,
-            mem_cost_cyc=mem_cost,
+            mem_cost_cyc=0.0 if is_zero_g2r else mem_cost,
             store_closure_penalty_cyc=store_pen,
             repack_amortized_cyc=0.0,
-            total_cost_d1=c_d1,
-            total_cost_d3=c_d3,
+            total_cost_d1=0.0 if is_zero_g2r else c_d1,
+            total_cost_d3=0.0 if is_zero_g2r else c_d3,
             store_vec_bytes=store_vec,
-            notes=f"Law1 DirectReg ({g2r_dst.selected_inst}, sectors={g2r_dst.gmem_sectors_32b})",
-            cost_5d=Cost5D(0.0, c_d1, c_d3, 0, 0),
-            propagation_trace=trace + (f"law1_g2r:{load_node.name}",),
+            notes=(
+                f"Law1 Zero-Cost Load Warp Alignment ({g2r_dst.selected_inst}, sectors={g2r_dst.gmem_sectors_32b})"
+                if is_zero_g2r
+                else f"Law1 DirectReg ({g2r_dst.selected_inst}, sectors={g2r_dst.gmem_sectors_32b})"
+            ),
+            cost_5d=g2r_cost_5d,
+            propagation_trace=trace + (g2r_tag,),
         )
     )
 
@@ -688,19 +729,6 @@ def propagate_and_absorb(
             base_hbm_cost = g2r_base.downgrade_cost_cyc * loop_mult * up_ld.boundary_attr.traffic_fraction
 
     plans: list[StopCandidate] = []
-    # Fallback: Law 1 in-place SMEM/Reg bridge
-    plans.append(_solve_in_place_smem_bridge(conflict, diag, base_hbm_cost))
-
-    t_init = diag.transform_t
-    if t_init is None:
-        t_init = F2Matrix.identity(conflict.m_dst.matrix.num_rows)
-
-    # BFS state: (edge_id, m_src, m_dst, t_rem, trace, last_op_id, visited_edges)
-    queue: deque[
-        tuple[int, LinearLayout, LinearLayout, F2Matrix, tuple[str, ...], int, frozenset[int]]
-    ] = deque()
-    queue.append((edge0.edge_id, conflict.m_src, conflict.m_dst, t_init, (), -1, frozenset({edge0.edge_id})))
-    visited: set[tuple[int, tuple[int, ...]]] = set()
 
     def _emit_zero_cost(reason: str, tr: tuple[str, ...]) -> None:
         plans.append(
@@ -726,6 +754,32 @@ def propagate_and_absorb(
                 propagation_trace=tr,
             )
         )
+
+    # Law 2 degenerate 0-round case: pure intra-thread register slot rename -> 0 instructions,
+    # Cost5D == (0,0,0,0,0) -> 5D Pareto automatically collapses to 1 unique zero-cost plan!
+    if (
+        src0.op_kind not in ("lop3_dequant", "fp4_dequant")
+        and store_pen <= 0.0
+        and is_pure_intra_thread_reg_rename(conflict.m_src, conflict.m_dst)
+    ):
+        _emit_zero_cost(
+            "Law2 intra-thread register slot rename (0 SHFL, 0 SMEM)",
+            ("law2_reg_rename",),
+        )
+
+    # Fallback: Law 1 in-place SMEM/Reg bridge
+    plans.append(_solve_in_place_smem_bridge(conflict, diag, base_hbm_cost))
+
+    t_init = diag.transform_t
+    if t_init is None:
+        t_init = F2Matrix.identity(conflict.m_dst.matrix.num_rows)
+
+    # BFS state: (edge_id, m_src, m_dst, t_rem, trace, last_op_id, visited_edges)
+    queue: deque[
+        tuple[int, LinearLayout, LinearLayout, F2Matrix, tuple[str, ...], int, frozenset[int]]
+    ] = deque()
+    queue.append((edge0.edge_id, conflict.m_src, conflict.m_dst, t_init, (), -1, frozenset({edge0.edge_id})))
+    visited: set[tuple[int, tuple[int, ...]]] = set()
 
     while queue:
         eid, m_s, m_d, t_rem, trace, last_op_id, path_edges = queue.popleft()
@@ -899,7 +953,7 @@ def propagate_and_absorb(
 
 
 class BoundedPermPropagator:
-    """Stage 2 Engine: delegates conflict resolution to the 3-Law Unified BFS `propagate_and_absorb`."""
+    """Stage 2 Engine: delegates unified conflict resolution to the 3-Law BFS `propagate_and_absorb`."""
 
     def __init__(
         self,
@@ -907,20 +961,19 @@ class BoundedPermPropagator:
         supports_tma: bool = True,
         hw: Any = None,
         enable_filtration_shfl: bool = True,
-        enable_orbit_intersection: bool = True,
     ) -> None:
         self.fix_smem_toll_cyc = fix_smem_toll_cyc
         self.hw = hw
         self.supports_tma = bool(hw.supports_tma) if hw is not None else bool(supports_tma)
         self.enable_filtration_shfl = bool(enable_filtration_shfl)
-        self.enable_orbit_intersection = bool(enable_orbit_intersection)
 
-    def run(self, fg: TileFlowGraph) -> BppPlanBundle:
-        init = AnchorFirstInitializer.initialize(
-            fg,
-            enable_orbit_intersection=self.enable_orbit_intersection,
-            suppress_paired_contraction=False,
-        )
+    def run(
+        self,
+        fg: TileFlowGraph,
+        *,
+        init_result: InitResult | None = None,
+    ) -> BppPlanBundle:
+        init = init_result if init_result is not None else AnchorFirstInitializer.initialize(fg)
         diagnosed = [(c, diagnose_conflict(c)) for c in init.conflicts]
         diagnosed.sort(key=lambda pair: pair[1].priority_score, reverse=True)
 
@@ -956,8 +1009,6 @@ class BoundedPermPropagator:
             graph_name=fg.name,
             conflict_results=tuple(conflict_results),
             fanout_results=tuple(fanout_results),
-            orbit_resolutions=dict(init.orbit_resolutions),
-            eliminated_fake_conflicts=init.eliminated_fake_conflicts,
         )
 
     def _resolve_fanout(self, fg: TileFlowGraph, fo: FanOutConflict) -> BppFanOutResult:
